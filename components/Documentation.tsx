@@ -214,7 +214,7 @@ const Documentation: React.FC<DocumentationProps> = ({ docs, onAddDoc, onUpdateD
            <h2 className="text-2xl md:text-3xl font-black text-slate-900 dark:text-white transition-colors tracking-tight">知识中心看板</h2>
            <p className="text-slate-500 dark:text-slate-400 mt-1 text-sm md:text-base font-medium transition-colors">支持本地 HTML 网页存档、Wiki 协作及工程标准检索</p>
         </div>
-        <div className="flex items-center space-x-3 w-full md:w-auto">
+        <div className="erp-tools flex items-center space-x-3 w-full md:w-auto">
              <div className="relative flex-1 md:w-64">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
                 <input 
@@ -263,7 +263,7 @@ const Documentation: React.FC<DocumentationProps> = ({ docs, onAddDoc, onUpdateD
            <button
              key={cat.id}
              onClick={() => setActiveCategory(cat.id)}
-             className={`px-6 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest whitespace-nowrap transition-all transform active:scale-95 border-2 shadow-sm ${
+             className={`shrink-0 px-4 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest whitespace-nowrap transition-all transform active:scale-95 border-2 shadow-sm ${
                activeCategory === cat.id 
                ? 'bg-primary-600 text-white border-primary-600 shadow-2xl shadow-primary-500/30 translate-y-[-4px]' 
                : 'bg-white dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-100 dark:border-slate-700 hover:bg-primary-100 dark:hover:bg-primary-800 hover:border-primary-500 hover:text-primary-700 dark:hover:text-primary-100 hover:shadow-lg'
@@ -321,10 +321,10 @@ const Documentation: React.FC<DocumentationProps> = ({ docs, onAddDoc, onUpdateD
         </div>
 
         {filteredDocs.length === 0 && (
-            <div className="p-32 text-center text-slate-300 flex flex-col items-center transition-all animate-in fade-in duration-500">
+            <div className="p-6 py-12 md:p-24 text-center text-slate-500 dark:text-slate-300 flex flex-col items-center transition-all animate-in fade-in duration-500">
                 <BookOpen className="w-20 h-20 mb-6 opacity-5" />
-                <p className="font-black text-lg uppercase tracking-widest">知识中心库空空如也</p>
-                <p className="text-sm font-bold mt-2 opacity-50">请尝试切换分类或通过上方按钮归档第一份资料</p>
+                <p className="font-black text-lg uppercase tracking-widest">暂无资料</p>
+                <p className="text-sm mt-2">试试其他分类，或点击「归档本地文件」添加资料</p>
             </div>
         )}
       </div>

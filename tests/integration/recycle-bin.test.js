@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { verifyPassword } from '../../server/auth/passwords.js';
 import {
   moveToRecycleBin,
   restoreRecycleItem,
@@ -37,6 +38,21 @@ class FakeRecyclePool {
 
   async query(sql, parameters = []) {
     const normalized = sql.replace(/\s+/g, ' ').trim();
+    if (normalized === 'SELECT id, json_data FROM projects ORDER BY id FOR UPDATE') {
+      return [[...this.tables.get('projects')].map(([id, json_data]) => ({ id, json_data }))];
+    }
+    if (normalized === 'UPDATE projects SET json_data = ? WHERE id = ?') {
+      this.tables.get('projects').set(parameters[1], JSON.parse(parameters[0]));
+      return [{ affectedRows: 1 }];
+    }
+    if (normalized.startsWith('UPDATE auth_sessions SET revoked_at')) {
+      this.revokedUserId = parameters[0];
+      return [{ affectedRows: 1 }];
+    }
+    if (normalized.startsWith('SELECT id FROM users WHERE LOWER')) {
+      const matches = [...this.tables.get('users').values()].filter(user => user.nickname === parameters[0]);
+      return [matches.map(({ id }) => ({ id }))];
+    }
     const selectJson = normalized.match(
       /^SELECT json_data FROM `?([a-z_]+)`? WHERE id = \? FOR UPDATE$/
     );
@@ -129,7 +145,8 @@ test('restore recreates the live record and removes the recycle item', async () 
 
   assert.deepEqual(pool.tables.get('projects').get('p-1'), {
     id: 'p-1',
-    name: 'Project One'
+    name: 'Project One',
+    revision: 1
   });
   assert.equal(pool.tables.get('recycle_bin').has('r-1'), false);
 });
@@ -166,4 +183,44 @@ test('permanent delete removes only the recycle item', async () => {
 
   assert.equal(pool.tables.get('recycle_bin').size, 0);
   assert.equal(pool.tables.get('projects').size, 0);
+});
+
+test('restoring an archive reconnects its node attachment and preserves later additions', async () => {
+  const pool = new FakeRecyclePool();
+  const file = { id: 'doc', url: '/api/uploads/test.pdf' };
+  pool.tables.set('archives', new Map([[file.id, { ...file, projectId: 'p' }]]));
+  pool.tables.get('projects').set('p', { id: 'p', nodes: [{ id: 'n', attachments: [file] }] });
+  const recycled = await moveToRecycleBin(pool, { resource: 'archives', id: file.id, user });
+  const attachments = () => pool.tables.get('projects').get('p').nodes[0].attachments;
+  assert.deepEqual(attachments(), []);
+  attachments().push({ id: 'later' });
+  await restoreRecycleItem(pool, recycled.id, user);
+  assert.deepEqual(attachments(), [file, { id: 'later' }]);
+});
+
+test('recycling an unlinked legacy archive leaves attachments in same-name projects intact', async () => {
+  const pool = new FakeRecyclePool();
+  const file = { id: 'doc', url: '/api/uploads/test.pdf' };
+  pool.tables.set('archives', new Map([[file.id, { ...file, projectName: '同名工程' }]]));
+  const projects = pool.tables.get('projects');
+  for (const id of ['p-1', 'p-2']) {
+    projects.set(id, { id, name: '同名工程', nodes: [{ id: 'n', attachments: [file] }] });
+  }
+  const recycled = await moveToRecycleBin(pool, { resource: 'archives', id: file.id, user });
+  assert.equal(recycled.attachmentLinks, undefined);
+  for (const project of projects.values()) assert.deepEqual(project.nodes[0].attachments, [file]);
+});
+
+test('restoring a legacy user retains the login password and revokes old sessions', async () => {
+  const pool = new FakeRecyclePool();
+  pool.tables.set('users', new Map());
+  pool.tables.get('recycle_bin').set('r-user', {
+    id: 'r-user', resourceType: 'users', originalId: 'employee',
+    data: { id: 'employee', role: 'User', nickname: '老账号', password: 'fixture-old-password' }
+  });
+  await assert.rejects(restoreRecycleItem(pool, 'r-user', { role: 'Admin' }), { statusCode: 403 });
+  await restoreRecycleItem(pool, 'r-user', { isDefaultAdmin: true });
+  const account = pool.tables.get('users').get('employee');
+  assert.equal(await verifyPassword('fixture-old-password', account.password), true);
+  assert.equal(pool.revokedUserId, account.id);
 });

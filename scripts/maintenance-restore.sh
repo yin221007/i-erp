@@ -82,11 +82,11 @@ run_restore_drill() {
 
 start_maintenance_response() {
   write_status running maintenance "Blocking new writes and draining requests"
-  application_compose stop frontend
+  application_compose stop frontend || return 1
   frontend_stopped=1
   backup_compose --profile backup-scheduler stop backup-scheduler \
     >/dev/null 2>&1 || true
-  maintenance_compose up -d
+  maintenance_compose up -d || return 1
   maintenance_started=1
   sleep "${MAINTENANCE_DRAIN_SECONDS:-5}"
 }
@@ -113,9 +113,11 @@ restore_database_from_snapshot() {
   [[ "$DB_NAME" =~ ^[A-Za-z0-9_]+$ ]] ||
     die "DB_NAME contains unsupported characters"
   db_client \
-    --execute="DROP DATABASE IF EXISTS \`$DB_NAME\`; CREATE DATABASE \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-  gzip -dc "$snapshot/database.sql.gz" | db_client "$DB_NAME"
-  compare_table_counts "$snapshot" "$DB_NAME"
+    --execute="DROP DATABASE IF EXISTS \`$DB_NAME\`; CREATE DATABASE \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci" || return 1
+  gzip -dc "$snapshot/database.sql.gz" | db_client "$DB_NAME" || return 1
+  EXPECTED_TABLE_COUNT_DELTAS="" compare_table_counts "$snapshot" "$DB_NAME" || return 1
+  # 账号和口令保留；快照中的旧会话需要重新验证身份。
+  revoke_restored_sessions "$DB_NAME"
 }
 
 validate_upload_archive() {
@@ -141,9 +143,9 @@ restore_uploads_from_snapshot() {
   staging="${UPLOADS_PATH}.restore-staging-${timestamp}"
   previous="${UPLOADS_PATH}.before-restore-${timestamp}"
   validate_upload_archive "$snapshot/uploads.tar.gz" || return 1
-  mkdir -p "$staging"
+  mkdir -p "$staging" || return 1
   if ! (
-    tar -xzf "$snapshot/uploads.tar.gz" -C "$staging"
+    tar -xzf "$snapshot/uploads.tar.gz" -C "$staging" || exit 1
     compare_upload_count "$snapshot" "$staging"
   ); then
     rm -rf -- "$staging"
@@ -174,7 +176,7 @@ cleanup_upload_quarantines() {
 
 stop_maintenance_response() {
   if [[ "$maintenance_started" -eq 1 ]]; then
-    maintenance_compose down >/dev/null 2>&1 || true
+    maintenance_compose down || return 1
     maintenance_started=0
   fi
 }
@@ -195,17 +197,17 @@ wait_for_backend_health() {
 }
 
 start_application() {
-  application_compose up -d backend
+  application_compose up -d backend || return 1
   wait_for_backend_health
 }
 
 resume_public_application() {
-  stop_maintenance_response
-  application_compose up -d frontend
-  backup_compose --profile backup-scheduler up -d backup-scheduler
+  stop_maintenance_response || return 1
+  application_compose up -d frontend || return 1
+  backup_compose --profile backup-scheduler up -d backup-scheduler || return 1
   wait_for_health \
     "http://127.0.0.1:${GREEN_FRONTEND_PORT:-${FRONTEND_PORT:-10667}}/health/ready" \
-    30
+    30 || return 1
   frontend_stopped=0
 }
 
@@ -227,7 +229,10 @@ automatic_rollback() {
   if [[ "$destructive_started" -eq 1 && -n "$pre_restore_snapshot" ]]; then
     write_status running automatic_rollback "Restore failed; rolling back"
     if [[ "$maintenance_started" -eq 0 ]]; then
-      start_maintenance_response
+      if ! start_maintenance_response; then
+        write_status failed rollback_failed "Unable to isolate public traffic for rollback"
+        exit "$original_status"
+      fi
     fi
     if ( stop_application ); then
       stop_status=0
@@ -248,7 +253,8 @@ automatic_rollback() {
         uploads_status=$?
       fi
     fi
-    if ( start_application ); then
+    backend_status=1
+    if [[ "$stop_status" -eq 0 && "$database_status" -eq 0 && "$uploads_status" -eq 0 ]] && ( start_application ); then
       backend_status=0
     else
       backend_status=$?
@@ -310,11 +316,11 @@ verify_restore_drill "$selected_snapshot"
 # PHASE 3: start_maintenance_response
 start_maintenance_response
 
-# PHASE 4: create_pre_restore_backup
-create_pre_restore_backup
-
-# PHASE 5: stop_application
+# PHASE 4: stop_application
 stop_application
+
+# PHASE 5: create_pre_restore_backup
+create_pre_restore_backup
 destructive_started=1
 
 # PHASE 6: restore_database
@@ -324,6 +330,15 @@ restore_database_from_snapshot "$selected_snapshot"
 # PHASE 7: restore_uploads
 write_status running restore_uploads "Restoring uploaded files"
 restore_uploads_from_snapshot "$selected_snapshot"
+
+# 此次两个迁移仅新增绑定字段和附件归属表，既有业务表行数应与快照完全相同。
+if [[ ",${EXPECTED_TABLE_COUNT_DELTAS:-}," != *,schema_migrations=* ]] &&
+   awk -F '\t' '$1 == "schema_migrations" { found=1 } END { exit !found }' "$selected_snapshot/table-counts.tsv"; then
+  applied="$(db_client --batch --skip-column-names "$DB_NAME" \
+    --execute="SELECT COUNT(*) FROM schema_migrations WHERE version IN ('015_bind_project_managers','016_upload_owners')")"
+  [[ "$applied" =~ ^[012]$ ]] || die "Unable to confirm prior migration count"
+  EXPECTED_TABLE_COUNT_DELTAS="${EXPECTED_TABLE_COUNT_DELTAS:+$EXPECTED_TABLE_COUNT_DELTAS,}schema_migrations=$((2 - applied))"
+fi
 
 # PHASE 8: start_application
 write_status running start_application "Starting backend for verification"

@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/db-client-args.sh"
+source "$SCRIPT_DIR/backup-manifest.sh"
 
 required_variables=(
   BACKUP_DIR
@@ -32,7 +33,9 @@ for required_file in \
 done
 
 (
-  cd "$BACKUP_DIR"
+  [[ ! -L "$BACKUP_DIR" ]] || exit 65
+  cd "$BACKUP_DIR" || exit 65
+  validate_snapshot_manifest || { printf 'Snapshot manifest incomplete or unsafe\n' >&2; exit 65; }
   sha256sum --check manifest.sha256
 )
 

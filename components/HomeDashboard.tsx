@@ -1,3 +1,7 @@
+import {productionTotals} from '../lib/production-records.js';
+import { pendingApprovalIds } from '../lib/approval-flow.js';
+import { getBeijingDateString, formatBeijingTime } from '../constants';
+import { getProductionDeviceItems } from '../lib/production-table-import.js';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
@@ -67,6 +71,7 @@ interface HomeDashboardProps {
   archives: ArchiveItem[];
   workLogs: WorkLogEntry[];
   messages: ChatMessage[];
+  messageDays?:Record<string,number>;
   channels: ChatChannel[];
   announcements: ChatAnnouncement[];
   currentUser: User;
@@ -81,6 +86,7 @@ interface HomeDashboardProps {
 type RiskLevel = 'critical' | 'warning' | 'info';
 
 interface NavigationContext {
+  approvalId?: string;
   projectId?: string;
   productionProjectId?: string;
   paymentId?: string;
@@ -286,9 +292,8 @@ const getVisibleData = (props: HomeDashboardProps) => {
         return visibleProjectNames.has(payment.projectName) || payment.managerName === currentUser.nickname;
       });
 
-  const visibleProduction = isGlobalUser
-    ? productionData
-    : productionData.filter(item => visibleProjectIds.has(item.projectId));
+  const visibleProduction = (isGlobalUser ? productionData : productionData.filter(item => visibleProjectIds.has(item.projectId)))
+    .map(record => ({ ...record, items: getProductionDeviceItems(record) }));
 
   const visibleSchedule = isGlobalUser
     ? schedule
@@ -348,17 +353,10 @@ const getVisibleData = (props: HomeDashboardProps) => {
   };
 };
 
-const buildPendingApprovalCount = (approvals: Approval[], currentUser: User) => approvals.filter(approval => {
-  if (approval.status !== 'Pending' || approval.applicantId === currentUser.id) return false;
-  const outcomes = approval.versions?.[0]?.outcomes || [];
-  const signedIds = outcomes.map(outcome => outcome.approverId);
-  return approval.approverIds.includes(currentUser.id) && !signedIds.includes(currentUser.id);
-}).length;
-
 const buildDashboardModel = (props: HomeDashboardProps) => {
   const visible = getVisibleData(props);
   const today = startOfToday();
-  const todayKey = today.toISOString().split('T')[0];
+  const todayKey = getBeijingDateString();
   const {
     canViewMoney,
     visibleProjects,
@@ -390,14 +388,13 @@ const buildDashboardModel = (props: HomeDashboardProps) => {
     projectId: record.projectId,
     projectName: record.projectName
   })));
-  const productionWaiting = productionItems.filter(item => item.status === 'Waiting').reduce((sum, item) => sum + (item.quantity || 0), 0);
-  const productionInStock = productionItems.filter(item => item.status === 'InStock').reduce((sum, item) => sum + (item.quantity || 0), 0);
-  const productionShipped = productionItems.filter(item => item.status === 'Shipped').reduce((sum, item) => sum + (item.quantity || 0), 0);
+  const totals = visibleProduction.map(record=>productionTotals(record));
+  const productionWaiting = totals.reduce((n,r)=>n+r.Waiting,0);
+  const productionInStock = totals.reduce((n,r)=>n+r.InStock,0);
+  const productionShipped = totals.reduce((n,r)=>n+r.Shipped,0);
   const productionTotal = productionWaiting + productionInStock + productionShipped;
   const productionProjectSummaries = visibleProduction.map(record => {
-    const waiting = record.items.filter(item => item.status === 'Waiting').reduce((sum, item) => sum + (item.quantity || 0), 0);
-    const inStock = record.items.filter(item => item.status === 'InStock').reduce((sum, item) => sum + (item.quantity || 0), 0);
-    const shipped = record.items.filter(item => item.status === 'Shipped').reduce((sum, item) => sum + (item.quantity || 0), 0);
+    const {Waiting:waiting,InStock:inStock,Shipped:shipped}=productionTotals(record);
     const total = waiting + inStock + shipped;
     return {
       projectId: record.projectId,
@@ -481,13 +478,8 @@ const buildDashboardModel = (props: HomeDashboardProps) => {
     const diff = daysBetween(today, date);
     return diff >= 0 && diff <= 7;
   });
-  const pendingApprovalsForUser = buildPendingApprovalCount(props.approvals, props.currentUser);
-  const pendingApprovalItems = props.approvals.filter(approval => {
-    if (approval.status !== 'Pending' || approval.applicantId === props.currentUser.id) return false;
-    const outcomes = approval.versions?.[0]?.outcomes || [];
-    const signedIds = outcomes.map(outcome => outcome.approverId);
-    return approval.approverIds.includes(props.currentUser.id) && !signedIds.includes(props.currentUser.id);
-  });
+  const pendingApprovalItems = props.approvals.filter(a => pendingApprovalIds(a).includes(props.currentUser.id));
+  const pendingApprovalsForUser = pendingApprovalItems.length;
 
   const risks: RiskItem[] = [];
 
@@ -607,7 +599,7 @@ const buildDashboardModel = (props: HomeDashboardProps) => {
       });
       return;
     }
-    const waitingCount = production.items.filter(item => item.status === 'Waiting').reduce((sum, item) => sum + (item.quantity || 0), 0);
+    const waitingCount = productionTotals(production).Waiting;
     if (waitingCount > 0) {
       risks.push({
         id: `production-risk-${project.id}`,
@@ -633,7 +625,8 @@ const buildDashboardModel = (props: HomeDashboardProps) => {
         title: approval.title,
         detail: `审批已停留 ${pendingDays} 天`,
         level: 'warning',
-        targetView: 'approvals',
+        targetContext: { approvalId: approval.id },
+      targetView: 'approvals',
         tag: '审批超时',
         due: getApprovalUpdatedAt(approval)
       });
@@ -666,6 +659,7 @@ const buildDashboardModel = (props: HomeDashboardProps) => {
       title: approval.title,
       detail: `${approval.applicantName} · ${approval.status}`,
       time: getApprovalUpdatedAt(approval),
+      targetContext: { approvalId: approval.id },
       targetView: 'approvals',
       type: '审批更新'
     })),
@@ -700,18 +694,18 @@ const buildDashboardModel = (props: HomeDashboardProps) => {
     .slice(0, 10);
 
   const activityTrend = Array.from({ length: 7 }, (_, idx) => {
-    const day = new Date(today);
-    day.setDate(today.getDate() - (6 - idx));
+    const day = new Date(todayKey);
+    day.setUTCDate(day.getUTCDate() - (6 - idx));
     const key = day.toISOString().split('T')[0];
-    const label = `${day.getMonth() + 1}/${day.getDate()}`;
+    const label = `${day.getUTCMonth() + 1}/${day.getUTCDate()}`;
     const count = [
       ...visibleProjects.map(project => project.createdAt || project.startDate),
       ...visibleArchives.map(archive => archive.createdAt || archive.uploadDate),
       ...visibleApprovals.map(getApprovalUpdatedAt),
       ...visibleWorkLogs.map(log => log.createdAt || log.date),
-      ...visibleMessages.map(message => message.timestamp)
-    ].filter(value => value?.startsWith(key)).length;
-    return { day: label, value: count };
+      ...(props.messageDays ? [] : visibleMessages.map(message => message.timestamp))
+    ].filter(value => value && (value.length === 10 ? value : getBeijingDateString(new Date(value))) === key).length;
+    return { day: label, value: count + (props.messageDays?.[key] || 0) };
   });
 
   return {
@@ -1012,9 +1006,10 @@ const HomeDashboard: React.FC<HomeDashboardProps> = props => {
     ...model.pendingApprovalItems.map(approval => ({
       id: `approval-${approval.id}`,
       title: approval.title,
-      detail: `${approval.applicantName} 发起 · ${approval.approverNamesDisplay}`,
-      meta: getApprovalUpdatedAt(approval),
+      detail: `${approval.applicantName} 发起 · ${approval.approverNamesDisplay || '待审核'}`,
+      meta: formatBeijingTime(getApprovalUpdatedAt(approval)),
       badge: '待我审批',
+      targetContext: { approvalId: approval.id },
       targetView: 'approvals'
     })),
     ...(props.chatUnreadCount > 0 ? [{
@@ -1046,7 +1041,7 @@ const HomeDashboard: React.FC<HomeDashboardProps> = props => {
         <div className="pointer-events-none absolute left-0 right-0 top-0 h-px bg-gradient-to-r from-transparent via-cyan-400/50 to-transparent" />
 
         <div className="relative p-4 md:p-5">
-          <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+          <div className="home-intro mb-4 flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
             <div>
               <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-cyan-200 bg-cyan-50 px-3 py-1 text-[10px] font-black uppercase tracking-[0.24em] text-cyan-700 dark:border-cyan-300/20 dark:bg-cyan-300/10 dark:text-cyan-100">
                 <RadioTower className="h-3.5 w-3.5" />
@@ -1072,7 +1067,16 @@ const HomeDashboard: React.FC<HomeDashboardProps> = props => {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+          <div className="md:hidden mb-3">
+            <h2 className="font-bold text-lg">今日工作</h2>
+            {todoEntries().slice(0,3).map(entry=><button key={entry.id}
+              onClick={()=>entry.targetView && props.onNavigate(entry.targetView, entry.targetContext)}
+              className="flex w-full items-center gap-2 py-2 text-left text-sm border-b dark:border-slate-700">
+              <span className="shrink-0 text-primary-700 dark:text-primary-300">{entry.badge}</span>
+              <span className="truncate flex-1 font-semibold">{entry.title}</span><ArrowRight size={16}/></button>)}
+            {!model.topTodoCount && <p className="text-sm mt-1">今天没有待办事项</p>}
+          </div>
+          <div className="home-metrics grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
             <MetricCard
               title="在建工程"
               value={`${model.activeProjects.length}`}

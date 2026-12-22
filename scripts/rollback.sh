@@ -18,21 +18,29 @@ GREEN_FRONTEND_PORT="${GREEN_FRONTEND_PORT:-10667}"
 
 stop_green_stack() {
   log "Stopping green containers"
-  docker stop "$GREEN_FRONTEND_CONTAINER" "$GREEN_BACKEND_CONTAINER" \
-    >/dev/null 2>&1 || true
+  local container existing
+  existing="$(docker ps -a --format '{{.Names}}')" || return 1
+  for container in "$GREEN_FRONTEND_CONTAINER" "$GREEN_BACKEND_CONTAINER"; do
+    if grep -Fxq -- "$container" <<< "$existing"; then
+      docker stop "$container" >/dev/null || return 1
+    fi
+  done
 }
 
 quarantine_failed_database() {
   local quarantine_root="$1"
+  umask 077
   mkdir -p "$quarantine_root"
   if ! db_dump \
       --single-transaction \
       --quick \
       "$DB_NAME" |
-      gzip -1 > "$quarantine_root/failed-database.sql.gz"; then
-    rm -f "$quarantine_root/failed-database.sql.gz"
-    log "Warning: failed-version database dump could not be retained"
+      gzip -1 > "$quarantine_root/failed-database.sql.gz.part"; then
+    rm -f "$quarantine_root/failed-database.sql.gz.part"
+    return 1
   fi
+  gzip -t "$quarantine_root/failed-database.sql.gz.part" || return 1
+  mv "$quarantine_root/failed-database.sql.gz.part" "$quarantine_root/failed-database.sql.gz"
 }
 
 restore_database() {
@@ -44,7 +52,8 @@ restore_database() {
   gzip -dc "$ROLLBACK_SNAPSHOT/database.sql.gz" |
     db_client \
       "$DB_NAME"
-  compare_table_counts "$ROLLBACK_SNAPSHOT" "$DB_NAME"
+  EXPECTED_TABLE_COUNT_DELTAS="" compare_table_counts "$ROLLBACK_SNAPSHOT" "$DB_NAME"
+  revoke_restored_sessions "$DB_NAME"
 }
 
 restore_uploads() {
@@ -102,10 +111,11 @@ main() {
 
   stop_green_stack
   compose_with_clean_env_file \
-    "$OLD_ENV_FILE" -f "$OLD_COMPOSE_FILE" stop >/dev/null 2>&1 || true
+    "$OLD_ENV_FILE" -f "$OLD_COMPOSE_FILE" stop
 
   quarantine_root="$BACKUP_ROOT/failed-rollbacks/$(date -u +%Y%m%dT%H%M%SZ)"
-  quarantine_failed_database "$quarantine_root"
+  quarantine_failed_database "$quarantine_root" ||
+    die "Current database could not be preserved. Production data was not overwritten."
   restore_database
   restore_uploads
   start_old_stack

@@ -85,12 +85,38 @@ async function synchronizeJobStatuses(pool, jobs) {
 
 export function createBackupRouter({
   backupCatalog = null,
+  health = null,
+  policyStore = null,
   maintenanceQueue = null,
   pool = null,
   failureLimiter = createFailureLimiter()
 } = {}) {
   const router = express.Router();
+  router.get('/backup/runtime',requireAuth,requireAdministrator,async (_req,res)=>{
+    res.set('Cache-Control','private, no-store');
+    if (!health || !pool) return unavailable(_req,res);
+    const start = performance.now();
+    try {
+      await pool.query('SELECT 1');
+      res.json({...health.snapshot(),databaseMs:Math.ceil(performance.now()-start)});
+    } catch {
+      res.status(503).json({error:'数据库探测失败'});
+    }
+  });
   const managementAvailable = backupCatalog && maintenanceQueue;
+  router.get('/backup/policy',requireAuth,requireAdministrator,async (_req,res)=>{
+    if (!policyStore) return unavailable(_req,res);
+    try { res.json(await policyStore.status()); }
+    catch { res.status(503).json({error:'备份策略读取失败，请核对配置目录'}); }
+  });
+  router.put('/backup/policy',requireAuth,requireAdministrator,async (req,res)=>{
+    if (!policyStore) return unavailable(req,res);
+    try { res.json(await policyStore.save(req.body,req.authUser.id)); }
+    catch (error) {
+      if ([400,409].includes(error.statusCode)) return res.status(error.statusCode).json({error:error.message});
+      res.status(503).json({error:'备份策略保存失败，请检查目录挂载和写入权限'});
+    }
+  });
 
   router.get(
     '/backup/catalog',
@@ -194,7 +220,7 @@ export function createBackupRouter({
               !(await verifyPassword(currentPassword, req.authUser.password))
             ) {
               failureLimiter.recordFailure(limiterKey);
-              return res.status(401).json({
+              return res.status(422).json({
                 error: 'Current administrator password is incorrect'
               });
             }

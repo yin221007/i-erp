@@ -1,4 +1,4 @@
-import type { ProductionSourceTable, ProductionUnit } from '../types';
+import type { ProductionItemDetails, ProjectProduction, ProductionSourceTable, ProductionUnit } from '../types';
 
 export function readProductionTables(file: File): Promise<ProductionSourceTable[]>;
 
@@ -6,6 +6,14 @@ export function detectProductionHeaders(table: ProductionSourceTable): {
   index: number;
   nameColumn: number;
 }[];
+
+export function getProductionTableView(table: ProductionSourceTable): ProductionSourceTable;
+
+export function getProductionDeviceItems(record: ProjectProduction): ProductionUnit[];
+
+export function filterProductionSheetRows(
+  table: ProductionSourceTable, itemIds: ReadonlySet<string>, options?: { keepSourceRows?: boolean }
+): ProductionSourceTable;
 
 export function prepareProductionTable(
   table: ProductionSourceTable,
@@ -15,4 +23,4 @@ export function prepareProductionTable(
     include?: Record<number, boolean>;
     actualSpecs?: Record<number, string>;
   }
-): { table: ProductionSourceTable; items: ProductionUnit[] };
+): { table: ProductionSourceTable; items: ProductionUnit[]; itemDetails: Record<string, ProductionItemDetails> };

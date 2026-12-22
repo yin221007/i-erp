@@ -1,3 +1,5 @@
+import {useChatHistory,useChatSearch,type ChatSummary} from '../lib/useChatHistory';
+import Avatar from './Avatar';
 
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { ChatMessage, ChatChannel, User, Project, Attachment, MessageType, ChatAnnouncement } from '../types';
@@ -8,20 +10,29 @@ import { API_URL, apiFetch } from '../lib/api';
 // Common Emojis List
 const EMOJIS = ['😀', '😃', '😄', '😁', '😆', '😅', '😂', '🤣', '😊', '😇', '🙂', '🙃', '😉', '😌', '😍', '🥰', '😘', '😗', '😙', '😚', '😋', '😛', '😝', '😜', '🤪', '🤨', '🧐', '🤓', '😎', '🤩', '🥳', '😏', '😒', '😞', '😔', '😟', '😕', '🙁', '🙃', '😣', '😖', '😫', '😩', '🥺', '😢', '😭', '😤', '😠', '😡', '🤬', '🤯', '😳', '🥵', '🥶', '😱', '😨', '😰', '😥', '😓', '🤗', '🤔', '🤭', '🤫', '🤥', '😶', '😐', '😑', '😬', '🙄', '😯', '😦', '😧', '😮', '😲', '🥱', '😴', '🤤', '😪', '😵', '🤐', '🥴', '🤢', '🤮', '🤧', '😷', '温暖', '🤒', '🤕', '🤑', '🤠', '😈', '👿', '👹', '👺', '🤡', '💩', '👻', '💀', '☠️', '👽', '👾', '🤖', '🎃', '😺', '😸', '😹', '😻', '😼', '😽', '🙀', '😿', '😾', '👍', '👎', '👏', '🤝', '👌', '✌️', '👊', '✊', '👋', '💪', '🙏', '💍', '💄', '💋', '💎', '❤️', '💔', '⭐', '💥', '🔥', '💧', '💤', '🎶', '☀️', '🌙', '🌈', '🌏', '📱', '💻', '📷', '📹', '📺', '📻', '📢', '🔔', '🔓', '🔒', '🔑', '🔨', '🔧', '⚙️', '🛒', '🎁', '🎈', '🎉', '🎊', '📅', '📋', '📌', '📎', '📊', '📈', '📉', '✉️', '📦', '📧', '📥', '📤'];
 
+export type ChatDraft = {
+  text: string; files: Attachment[]; uploads: number; sending?: boolean; retry?: ChatMessage;
+};
+export type DraftMap = Record<string, ChatDraft>;
+const emptyDraft: ChatDraft = {text:'', files:[], uploads:0};
+
 interface TeamChatProps {
+  drafts: DraftMap;
+  setDrafts: React.Dispatch<React.SetStateAction<DraftMap>>;
   currentUser: User;
+  summary: ChatSummary|null;
   messages: ChatMessage[];
   channels: ChatChannel[];
   projects: Project[];
   users: User[];
-  onSendMessage: (msg: ChatMessage) => void;
-  onDeleteMessage: (id: string) => void;
-  onAddChannel: (channel: ChatChannel) => void;
+  onSendMessage: (msg: ChatMessage) => Promise<ChatMessage|false>;
+  onDeleteMessage: (id: string) => Promise<boolean>;
+  onAddChannel: (channel: ChatChannel) => Promise<string | null>;
   onUpdateChannel?: (channel: ChatChannel) => void; 
   onDeleteChannel?: (channelId: string) => void;
   onExportData?: () => void;
   lastReadMap: Record<string, string>;
-  onMarkRead: (channelId: string) => void;
+  onMarkRead: (channelId: string, through: string) => void;
   activeChannelId: string;
   onChannelSelect: (channelId: string) => void;
   
@@ -33,8 +44,8 @@ interface TeamChatProps {
 }
 
 const TeamChat: React.FC<TeamChatProps> = ({ 
-  currentUser, 
-  messages, 
+  drafts, setDrafts, currentUser,
+  messages,summary,
   channels, 
   projects, 
   users, 
@@ -53,13 +64,42 @@ const TeamChat: React.FC<TeamChatProps> = ({
   onUpdateAnnouncement,
   onDeleteAnnouncement
 }) => {
-  const [newMessage, setNewMessage] = useState('');
+  // 父级保留草稿；上传完成时使用发起上传时的账号和频道，不读当前选中的频道。
+  const key = JSON.stringify([currentUser.id, activeChannelId]);
+  const draft = drafts[key] || emptyDraft;
+  const newMessage = draft.text;
+  const attachments = draft.files;
+  const isUploading = draft.uploads > 0;
+  const change = (edit: (d:ChatDraft)=>ChatDraft) => setDrafts(prev=>({...prev,[key]:edit(prev[key]||emptyDraft)}));
+  const setNewMessage = (value: React.SetStateAction<string>) => change(d=>d.sending ? d : ({
+    ...d, text: typeof value==='function' ? value(d.text) : value, retry:undefined
+  }));
+  const setAttachments = (edit:(a:Attachment[])=>Attachment[]) => change(d=>d.sending ? d : ({
+    ...d, files:edit(d.files),retry:undefined
+  }));
+  const setUploadingCount = (edit:(n:number)=>number) => change(d=>({...d,uploads:edit(d.uploads)}));
+  // 仅隐藏本机账号的会话入口，新消息到来或通过通讯录重开时自动恢复。
+  const hiddenKey = 'ierp_hidden_chats_'+currentUser.id;
+  const [hiddenChats,setHiddenChats] = useState<Record<string,string>>(()=>{
+    try { return JSON.parse(localStorage.getItem(hiddenKey) || '{}') || {}; } catch { return {}; }
+  });
+  const toggleHidden = (id:string, hide:boolean) => {
+    const updated = {...hiddenChats};
+    if (hide) updated[id] = new Date().toISOString();
+    else delete updated[id];
+    setHiddenChats(updated);
+    try { localStorage.setItem(hiddenKey,JSON.stringify(updated)); } catch { /* 隐私浏览只保留当前页面 */ }
+    if (hide && activeChannelId===id) handleBackToList();
+  };
   const [searchTerm, setSearchTerm] = useState('');
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
-  
-  const [uploadingCount, setUploadingCount] = useState(0);
-  const isUploading = uploadingCount > 0;
-
+  const [inChatQuery, setInChatQuery] = useState('');
+  const searchChannels=useChatSearch(searchTerm,!!summary);
+  const activeChannel = channels.find(c => c.id === activeChannelId);
+  const history=useChatHistory(activeChannel?.id || '',summary,inChatQuery.trim().slice(0,120));
+  const [pageSize,setPageSize] = useState(50);
+  const [showSearch,setShowSearch] = useState(false);
+  const matches = (msg: ChatMessage, term: string) =>
+    [msg.content, msg.userName,...(msg.attachments || []).map(a=>a.name)].join(' ').toLowerCase().includes(term);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
 
@@ -89,7 +129,8 @@ const TeamChat: React.FC<TeamChatProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
 
   // Derived Data
-  const activeChannel = channels.find(c => c.id === activeChannelId);
+  const members = useMemo(()=>new Map(users.map(user=>[user.id,user])),[users]);
+
   const isAdmin = currentUser.role === 'Admin';
   
   const isChannelCreator = activeChannel?.creatorId === currentUser.id;
@@ -119,14 +160,8 @@ const TeamChat: React.FC<TeamChatProps> = ({
 
   const getOnlineCount = (participantIds?: string[]) => (participantIds || []).filter(id => checkIsOnline(id)).length;
 
-  const accessibleChannels = useMemo(() => {
-    return channels.filter(c => {
-        if (c.type === 'General') return true;
-        if (c.type === 'Project' && isAdmin) return true; 
-        return c.participants?.includes(currentUser.id);
-    });
-  }, [channels, currentUser, isAdmin]);
-
+  // 频道集合由服务端按成员和工程可见范围裁剪。
+  const accessibleChannels = channels;
   useEffect(() => {
       if (activeChannelId) {
           setMobileView('chat');
@@ -135,22 +170,23 @@ const TeamChat: React.FC<TeamChatProps> = ({
       }
   }, [activeChannelId]);
 
-  useEffect(() => {
-      if (!activeChannelId) return;
-      onMarkRead(activeChannelId);
-  }, [activeChannelId, messages.length]); 
-
   const getUnreadCount = (channelId: string) => {
-      if (channelId === activeChannelId) return 0;
+
       const lastRead = lastReadMap[channelId] || '1970-01-01';
-      return messages.filter((m: ChatMessage) => m.channelId === channelId && m.timestamp > lastRead).length;
+      if(summary){
+        const entry=summary.channels.find(c=>c.id===channelId);
+        return entry && entry.latest>lastRead ? entry.unread : 0;
+      }
+      return messages.filter((m: ChatMessage) => m.channelId === channelId && m.userId !== currentUser.id && m.timestamp > lastRead).length;
   };
 
   const filteredChannels = useMemo(() => {
       const term = searchTerm.toLowerCase();
-      if (!term) return accessibleChannels;
+      if (!term) return accessibleChannels.filter(c=>c.type!=='Private' || !hiddenChats[c.id] ||
+        (summary?.channels.find(row=>row.id===c.id)?.latest || '')>hiddenChats[c.id] || messages.some(m=>m.channelId===c.id && m.timestamp>hiddenChats[c.id]));
+      const found = new Set(messages.filter(m=>matches(m,term)).map(m=>m.channelId));
       return accessibleChannels.filter((c: ChatChannel) => {
-          if (c.name.toLowerCase().includes(term)) return true;
+          if (searchChannels.includes(c.id) || found.has(c.id) || c.name.toLowerCase().includes(term)) return true;
           if (c.type === 'Private') {
               const otherId = c.participants?.find((id: string) => id !== currentUser.id);
               const otherUser = users.find((u: User) => u.id === otherId);
@@ -158,7 +194,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
           }
           return false;
       });
-  }, [accessibleChannels, searchTerm, users, currentUser]);
+  }, [accessibleChannels, searchTerm, users, currentUser, messages, hiddenChats,summary,searchChannels]);
 
   const channelAnnouncements = useMemo(() => {
       if (!activeChannelId) return [];
@@ -210,21 +246,37 @@ const TeamChat: React.FC<TeamChatProps> = ({
   };
 
   const channelMessages = useMemo(() => {
-      return messages
+      const active=messages.filter(m=>m.channelId===activeChannelId);
+      return [...new Map([...history.items,...active].map(m=>[m.id,m])).values()]
         .filter(m => m.channelId === activeChannelId)
         .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-  }, [messages, activeChannelId]);
+  }, [messages, activeChannelId,history.items]);
+
+  const last = channelMessages.at(-1);
+  const markVisible = () => {
+    const el = messagesContainerRef.current;
+    if (!el || !activeChannel || inChatQuery || !last || last.timestamp <= (lastReadMap[activeChannelId] || '') ||
+      document.visibilityState !== 'visible' || !el.clientHeight || el.scrollHeight-el.scrollTop-el.clientHeight > 4) return;
+    onMarkRead(activeChannelId, last.timestamp);
+  };
+  useEffect(() => {
+    const frame = requestAnimationFrame(markVisible);
+    document.addEventListener('visibilitychange',markVisible);
+    return () => {cancelAnimationFrame(frame);document.removeEventListener('visibilitychange',markVisible);};
+  }, [activeChannelId, last?.id, inChatQuery, mobileView, onMarkRead]);
 
   const scrollToBottom = (force = false) => {
       if (force || isNearBottomRef.current) {
-          messagesEndRef.current?.scrollIntoView({ behavior: force ? 'auto' : 'smooth' });
+          const list = messagesContainerRef.current;
+          if (list) list.scrollTo({top:list.scrollHeight,behavior:force?'instant':'smooth'});
       }
   };
 
   const handleScroll = () => {
       if (messagesContainerRef.current) {
           const { scrollTop, scrollHeight, clientHeight } = messagesContainerRef.current;
-          isNearBottomRef.current = scrollHeight - scrollTop - clientHeight < 150;
+          isNearBottomRef.current = scrollHeight - scrollTop - clientHeight < 24;
+          markVisible();
       }
   };
 
@@ -239,16 +291,22 @@ const TeamChat: React.FC<TeamChatProps> = ({
       } else {
           scrollToBottom();
       }
-  }, [channelMessages.length, currentUser.id]);
+  }, [last?.id, currentUser.id]);
 
   const handleChannelSelect = (channelId: string) => {
+      if (hiddenChats[channelId]) toggleHidden(channelId,false);
+      const query = searchTerm.trim().toLowerCase();
+      const searchInGroup = !!query && (searchChannels.includes(channelId) || messages.some(m=>m.channelId===channelId && matches(m,query)));
+      setInChatQuery(searchInGroup ? query : '');
+      setShowSearch(searchInGroup);
+      setPageSize(50);
       onChannelSelect(channelId);
       setMobileView('chat'); 
-      setSearchTerm(''); 
+      setSearchTerm(''); setShowEmojiPicker(false);
   };
 
   const handleBackToList = () => {
-      onChannelSelect(''); 
+      setShowSearch(false); setInChatQuery(''); setPageSize(50); onChannelSelect('');
       setMobileView('list');
   };
 
@@ -257,12 +315,13 @@ const TeamChat: React.FC<TeamChatProps> = ({
       setShowEmojiPicker(false);
   };
 
-  const handleSendMessage = () => {
+  const handleSendMessage = async () => {
+      if (!activeChannel || draft.sending) return;
       if ((!newMessage.trim() && attachments.length === 0) || isUploading) return;
 
       const msgType: MessageType = attachments.length > 0 ? 'file' : 'text';
 
-      const msg: ChatMessage = {
+      const msg: ChatMessage = draft.retry || {
           id: Math.random().toString(36).substr(2, 9),
           channelId: activeChannelId,
           userId: currentUser.id,
@@ -274,13 +333,15 @@ const TeamChat: React.FC<TeamChatProps> = ({
           attachments: [...attachments],
       };
 
-      setNewMessage('');
-      setAttachments([]);
+      change(d=>({...d,sending:true}));
       setShowEmojiPicker(false);
-      setTimeout(() => onSendMessage(msg), 0);
+      const saved = await onSendMessage(msg);
+      if(saved && summary) history.sent(saved);
+      change(d=>saved ? emptyDraft : {...d,sending:false,retry:msg});
   };
 
   const uploadFile = async (file: File) => {
+      if (!activeChannel || draft.sending) return;
       if (file.size > MAX_FILE_SIZE) {
           alert(`文件过大 (超过 ${(MAX_FILE_SIZE / 1024 / 1024 / 1024).toFixed(1)}GB)，请使用其他方式传输。`);
           return;
@@ -292,6 +353,8 @@ const TeamChat: React.FC<TeamChatProps> = ({
           const uploadRes = await apiFetch(`${API_URL}/upload`, { method: 'POST', body: formData });
           if (!uploadRes.ok) throw new Error('Upload failed');
           const fileData = await uploadRes.json();
+          if (typeof fileData?.url!=='string' || !/^\/api\/uploads\/[^/?#]+$/.test(fileData.url))
+            throw new Error('Invalid upload');
           
           const newAtt: Attachment = {
               id: Math.random().toString(36).substr(2, 9),
@@ -333,7 +396,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
 
   const handleDeleteMsg = (id: string) => {
       if (window.confirm("确定要删除这条消息吗？")) {
-          onDeleteMessage(id);
+          void onDeleteMessage(id).then(ok=>{if(ok)history.remove(id)});
       }
   };
 
@@ -347,7 +410,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
       document.body.removeChild(link);
   };
 
-  const handleCreateGroup = () => {
+  const handleCreateGroup = async () => {
       if (!newGroupName) return alert("请输入群组名称");
       if (selectedMembers.length === 0) return alert("请至少选择一个成员");
 
@@ -360,7 +423,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
           createdAt: new Date().toISOString()
       };
 
-      onAddChannel(newChannel);
+      if (!await onAddChannel(newChannel)) return;
       setShowCreateGroup(false);
       setNewGroupName('');
       setSelectedMembers([]);
@@ -368,7 +431,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
       setMobileView('chat');
   };
 
-  const handleStartPrivateChat = (targetUserId: string) => {
+  const handleStartPrivateChat = async (targetUserId: string) => {
       const existing = channels.find((c: ChatChannel) => 
           c.type === 'Private' && 
           c.participants?.includes(currentUser.id) && 
@@ -376,7 +439,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
       );
 
       if (existing) {
-          onChannelSelect(existing.id);
+          handleChannelSelect(existing.id);
       } else {
           const targetUser = users.find((u: User) => u.id === targetUserId);
           const newChannel: ChatChannel = {
@@ -386,8 +449,9 @@ const TeamChat: React.FC<TeamChatProps> = ({
               participants: [currentUser.id, targetUserId],
               createdAt: new Date().toISOString()
           };
-          onAddChannel(newChannel);
-          onChannelSelect(newChannel.id);
+          const created = await onAddChannel(newChannel);
+          if (!created) return;
+          handleChannelSelect(created);
       }
       setMobileView('chat');
   };
@@ -456,7 +520,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
       const otherUserId = getChannelOtherUserId(c);
       
       const canDelete = onDeleteChannel && (
-          isPrivate || 
+          !isPrivate &&
           (c.type === 'Group' && (isAdmin || c.creatorId === currentUser.id))
       );
       
@@ -464,7 +528,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
         <div key={c.id} className="flex items-center group relative mb-1">
             <button 
                 onClick={() => handleChannelSelect(c.id)} 
-                className={`flex-1 flex items-center justify-between px-3 py-3 md:py-2 rounded-lg text-sm font-medium transition-colors ${activeChannelId === c.id ? 'bg-primary-600 text-white shadow-lg' : 'text-slate-600 dark:text-primary-300 hover:bg-slate-300 dark:hover:bg-slate-800'}`}
+                className={`min-w-0 flex-1 flex items-center justify-between px-3 py-3 md:py-2 rounded-lg text-sm font-medium transition-colors ${activeChannelId === c.id ? 'bg-primary-600 text-white shadow-lg' : 'text-slate-600 dark:text-primary-300 hover:bg-slate-300 dark:hover:bg-slate-800'}`}
             >
                 <div className="flex items-center min-w-0">
                     <div className="relative">
@@ -479,11 +543,14 @@ const TeamChat: React.FC<TeamChatProps> = ({
                     </span>
                 )}
             </button>
+            {isPrivate && <button type="button" className="p-3 text-xs shrink-0 text-slate-500"
+                aria-label={'仅在本机隐藏与'+getChannelDisplayName(c)+'的会话'}
+                onClick={()=>toggleHidden(c.id,true)}>隐藏</button>}
             {canDelete && (
                 <button 
-                    onClick={(e) => { e.stopPropagation(); onDeleteChannel && onDeleteChannel(c.id); }}
-                    className="absolute right-2 p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 rounded opacity-0 group-hover:opacity-100 transition-opacity z-10"
-                    title={isPrivate ? "删除会话" : "解散群组"}
+                    onClick={(e) => { e.stopPropagation(); onDeleteChannel && window.confirm('确定解散此群？所有成员都会失去该会话入口。') && onDeleteChannel(c.id); }}
+                    className="hidden md:block absolute right-2 p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 rounded opacity-0 group-hover:opacity-100 transition-opacity z-10"
+                    title="解散群组"
                 >
                     <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -494,7 +561,8 @@ const TeamChat: React.FC<TeamChatProps> = ({
 
   const groupedMessages = useMemo(() => {
       const groups: { date: string; msgs: ChatMessage[] }[] = [];
-      channelMessages.forEach(msg => {
+      const visible = inChatQuery && !summary ? channelMessages.filter(m=>matches(m,inChatQuery.trim().toLowerCase())) : channelMessages;
+      (summary?visible:visible.slice(-pageSize)).forEach(msg => {
           const date = formatBeijingTime(msg.timestamp, { year: 'numeric', month: 'long', day: 'numeric' }).split(' ')[0];
           const lastGroup = groups[groups.length - 1];
           if (lastGroup && lastGroup.date === date) {
@@ -504,7 +572,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
           }
       });
       return groups;
-  }, [channelMessages]);
+  }, [channelMessages, pageSize, inChatQuery, summary]);
 
   return (
     <div className="flex h-full bg-white dark:bg-slate-800 rounded-3xl shadow-sm border border-slate-300 dark:border-slate-700 overflow-hidden relative transition-all">
@@ -519,7 +587,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
                     <input 
                         type="text" 
-                        placeholder="搜索内容、频道..." 
+                        placeholder="搜索消息、文件、会话"
                         className="w-full pl-9 pr-3 py-2.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 dark:text-white shadow-inner"
                         value={searchTerm}
                         onChange={e => setSearchTerm(e.target.value)}
@@ -548,16 +616,16 @@ const TeamChat: React.FC<TeamChatProps> = ({
                     <h3 className="px-3 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-[0.2em] mb-3">{searchTerm ? '结果: 私信' : '私密对话'}</h3>
                     {privateChannels.map(c => {
                         const avatar = getChannelAvatar(c);
-                        return renderChannelButton(c, <div className="w-6 h-6 rounded-lg bg-white dark:bg-slate-700 mr-2 overflow-hidden flex-shrink-0 border border-slate-200 dark:border-slate-600 shadow-sm">{avatar ? <img src={avatar} loading="lazy" decoding="async" className="w-full h-full object-cover"/> : <UserIcon className="w-4 h-4 m-1 text-slate-400" />}</div>);
+                        return renderChannelButton(c, <div className="w-6 h-6 rounded-lg bg-white dark:bg-slate-700 mr-2 overflow-hidden flex-shrink-0 border border-slate-200 dark:border-slate-600 shadow-sm">{avatar ? <Avatar url={avatar} name={getChannelDisplayName(c)}/> : <UserIcon className="w-4 h-4 m-1 text-slate-400" />}</div>);
                     })}
                     {!searchTerm && (
                         <div className="mt-4 pt-4 border-t border-slate-300 dark:border-slate-700 px-3">
                             <p className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-3">快速发起聊天:</p>
                             <div className="space-y-1">
-                                {users.filter(u => u.id !== currentUser.id).slice(0, 8).map(u => (
+                                {users.filter(u => u.id !== currentUser.id).map(u => (
                                     <button key={u.id} onClick={() => handleStartPrivateChat(u.id)} className="flex items-center gap-2 w-full py-2 text-xs text-slate-600 dark:text-slate-400 hover:text-primary-600 hover:bg-white dark:hover:bg-slate-700 rounded-lg px-2 transition-all font-bold group">
                                         <div className="relative w-5 h-5 rounded-md bg-white dark:bg-slate-700 overflow-hidden border border-slate-100 group-hover:border-primary-200 shadow-sm">
-                                            <img src={u.avatar} loading="lazy" decoding="async" className="w-full h-full object-cover"/>
+                                            <Avatar url={u.avatar} name={u.nickname}/>
                                             <StatusDot userId={u.id} />
                                         </div>
                                         {u.nickname}
@@ -573,19 +641,20 @@ const TeamChat: React.FC<TeamChatProps> = ({
 
         {/* Right Chat Area */}
         <div className={`
-            flex-1 flex-col min-w-0 bg-white dark:bg-slate-800 relative h-full md:flex transition-all
-            ${mobileView === 'chat' ? 'flex fixed inset-0 z-30' : 'hidden'}
+            flex-1 flex-col min-w-0 bg-white dark:bg-slate-800 md:relative h-full md:flex
+            ${mobileView === 'chat' ? 'chat-room flex fixed inset-0 z-40' : 'hidden'}
         `}>
             <div className="h-16 md:h-16 border-b border-slate-300 dark:border-slate-700 flex items-center justify-between px-4 md:px-6 bg-white dark:bg-slate-800 shrink-0 shadow-sm z-40 relative">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
                      <button 
                         onClick={handleBackToList}
-                        className="md:hidden flex-shrink-0 w-9 h-9 flex items-center justify-center bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-xl hover:bg-slate-200 transition-colors shadow-sm"
+                        aria-label="返回会话" className="md:hidden flex-shrink-0 w-9 h-9 flex items-center justify-center bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-xl hover:bg-slate-200 transition-colors shadow-sm"
                      >
                         <ChevronLeft className="w-6 h-6" />
                      </button>
+                     <button aria-label="搜索本会话" onClick={()=>{setShowSearch(!showSearch);setInChatQuery('')}}><Search size={18}/></button>
                      <div className="flex items-center gap-2.5 overflow-hidden flex-1">
-                         <div className="flex-shrink-0 p-1.5 bg-slate-100 dark:bg-slate-700 rounded-lg">{activeChannel?.type === 'General' ? <Hash className="w-5 h-5 text-primary-500" /> : activeChannel?.type === 'Private' ? <Lock className="w-4 h-4 text-orange-500" /> : <Users className="w-5 h-5 text-emerald-500" />}</div>
+                         <div className="hidden md:block flex-shrink-0 p-1.5 bg-slate-100 dark:bg-slate-700 rounded-lg">{activeChannel?.type === 'General' ? <Hash className="w-5 h-5 text-primary-500" /> : activeChannel?.type === 'Private' ? <Lock className="w-4 h-4 text-orange-500" /> : <Users className="w-5 h-5 text-emerald-500" />}</div>
                          <div className="flex flex-col min-w-0">
                             <h2 className="text-lg font-black text-slate-800 dark:text-white truncate transition-colors">{activeChannel ? getChannelDisplayName(activeChannel) : '选择一个频道开始沟通'}</h2>
                             {activeChannel?.type === 'Private' && (
@@ -645,11 +714,22 @@ const TeamChat: React.FC<TeamChatProps> = ({
                 </div>
             )}
 
+            {showSearch && <div className="flex gap-2 p-2"><input autoFocus type="search" maxLength={120} className="rounded-lg px-3 min-w-0 flex-1 dark:bg-slate-700" placeholder="查找本会话内容或文件" value={inChatQuery} onChange={e=>setInChatQuery(e.target.value)}/><button onClick={()=>{setShowSearch(false);setInChatQuery('')}}>完成</button></div>}
             <div 
-                className="flex-1 overflow-y-auto p-4 md:p-8 space-y-8 bg-slate-200/50 dark:bg-slate-900/40 overscroll-none transition-all custom-scrollbar"
+                className="flex-1 min-h-0 overflow-y-auto p-4 md:p-8 space-y-8 bg-slate-200/50 dark:bg-slate-900/40 overscroll-none transition-all custom-scrollbar"
                 ref={messagesContainerRef}
                 onScroll={handleScroll}
             >
+                {history.error && <button role="alert" className="text-red-600 p-2" onClick={history.retry}>{history.error}</button>}
+                {(summary?history.more:channelMessages.length>pageSize) && <button disabled={history.busy} className="block mx-auto text-primary-600" onClick={async()=>{
+
+                  const el=messagesContainerRef.current;
+                  const height=el?.scrollHeight || 0;
+                  if(summary) await history.older(); else setPageSize(n=>n+50);
+                  if(el) requestAnimationFrame(()=>{el.scrollTop+=el.scrollHeight-height});
+                }}>查看更早消息</button>}
+                {history.busy && <p role="status" className="text-center">读取中…</p>}
+                {!history.busy && !groupedMessages.length && <p className="text-center text-sm text-slate-500">{inChatQuery?'没有匹配的消息':'暂无消息'}</p>}
                 {groupedMessages.map((group, idx) => (
                     <div key={idx} className="space-y-8">
                         <div className="flex items-center justify-center"><span className="text-[10px] font-black text-slate-500 uppercase tracking-[0.2em] bg-white/80 dark:bg-slate-800/80 backdrop-blur px-4 py-1.5 rounded-full border border-slate-300 dark:border-slate-700 shadow-sm">{group.date}</span></div>
@@ -661,7 +741,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
                             return (
                                 <div key={msg.id} className={`flex gap-4 group ${isMe ? 'flex-row-reverse' : ''} animate-in fade-in slide-in-from-bottom-2 duration-300`}>
                                     <div className="relative flex-shrink-0">
-                                        <div className="w-10 h-10 md:w-11 md:h-11 rounded-xl bg-white dark:bg-slate-700 border-2 border-white dark:border-slate-600 shadow-md overflow-hidden transition-transform group-hover:scale-105"><img src={msg.userAvatar} alt={msg.userName} loading="lazy" decoding="async" className="w-full h-full object-cover" /></div>
+                                        <div className="w-10 h-10 md:w-11 md:h-11 rounded-xl bg-white dark:bg-slate-700 border-2 border-white dark:border-slate-600 shadow-md overflow-hidden transition-transform group-hover:scale-105"><Avatar url={isMe ? currentUser.avatar : members.get(msg.userId)?.avatar} backup={msg.userAvatar} name={msg.userName}/></div>
                                         <StatusDot userId={msg.userId} />
                                     </div>
                                     <div className={`flex flex-col max-w-[80%] md:max-w-[70%] ${isMe ? 'items-end' : 'items-start'}`}>
@@ -693,19 +773,21 @@ const TeamChat: React.FC<TeamChatProps> = ({
                 <div ref={messagesEndRef} />
             </div>
 
-            <div className="p-4 bg-white dark:bg-slate-800 border-t border-slate-300 dark:border-slate-700 relative transition-all">
+            <div className="chat-footer p-4 bg-white dark:bg-slate-800 border-t border-slate-300 dark:border-slate-700 relative transition-all">
                 {showEmojiPicker && (<div className="absolute bottom-full left-4 mb-4 bg-white dark:bg-slate-800 border-2 border-slate-300 dark:border-slate-700 shadow-2xl rounded-[2rem] p-5 w-80 h-72 overflow-y-auto grid grid-cols-8 gap-1.5 z-50 animate-in slide-in-from-bottom-4">{EMOJIS.map(e => (<button key={e} onClick={() => handleAddEmoji(e)} className="text-2xl hover:bg-slate-100 dark:hover:bg-slate-700 rounded-xl p-2 flex items-center justify-center transition-all hover:scale-125">{e}</button>))}</div>)}
+                {draft.retry && <div role="alert" className="mb-2 text-sm text-red-600">发送未确认，已保留内容。<button onClick={handleSendMessage} disabled={draft.sending}>重新发送</button></div>}
+                {draft.sending && <p role="status">发送中…</p>}
                 {attachments.length > 0 && (<div className="flex flex-wrap gap-2.5 mb-4 animate-in slide-in-from-left-2">{attachments.map(att => (<div key={att.id} className="flex items-center gap-2 bg-primary-50 dark:bg-primary-900/30 text-primary-700 dark:text-primary-300 px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest border-2 border-primary-100 dark:border-primary-800 shadow-sm"><span className="truncate max-w-[180px]">{att.name}</span><button onClick={() => setAttachments(prev => prev.filter(a => a.id !== att.id))} className="hover:text-red-500 p-1"><X className="w-3.5 h-3.5" /></button></div>))}</div>)}
-                <div className="flex gap-3 items-end max-w-5xl mx-auto">
+                <div className="chat-composer flex gap-1 md:gap-3 items-end max-w-5xl mx-auto">
                     <button onClick={() => setShowEmojiPicker(!showEmojiPicker)} className={`p-3 rounded-xl transition-all shadow-sm ${showEmojiPicker ? 'bg-primary-600 text-white' : 'bg-slate-100 dark:bg-slate-700 text-slate-500 hover:text-primary-600 hover:bg-white border-2 border-transparent hover:border-primary-100'}`} title="表情"><Smile className="w-6 h-6 md:w-5 md:h-5" /></button>
-                    <button onClick={() => imageInputRef.current?.click()} className="p-3 bg-slate-100 dark:bg-slate-700 text-slate-500 hover:text-primary-600 hover:bg-white border-2 border-transparent hover:border-primary-100 rounded-xl transition-all shadow-sm" disabled={isUploading} title="发送图片"><ImageIcon className="w-6 h-6 md:w-5 md:h-5" /></button>
+                    <button onClick={() => imageInputRef.current?.click()} className="p-3 bg-slate-100 dark:bg-slate-700 text-slate-500 hover:text-primary-600 hover:bg-white border-2 border-transparent hover:border-primary-100 rounded-xl transition-all shadow-sm" disabled={isUploading || draft.sending || !activeChannel} title="发送图片"><ImageIcon className="w-6 h-6 md:w-5 md:h-5" /></button>
                     <input type="file" id="imageInput" ref={imageInputRef} className="hidden" accept="image/*" onChange={handleFileUpload} />
-                    <button onClick={() => fileInputRef.current?.click()} className="hidden sm:block p-3 bg-slate-100 dark:bg-slate-700 text-slate-500 hover:text-primary-600 hover:bg-white border-2 border-transparent hover:border-primary-100 rounded-xl transition-all shadow-sm" disabled={isUploading} title="发送文件"><Paperclip className="w-5 h-5" /></button>
+                    <button onClick={() => fileInputRef.current?.click()} className="p-3 bg-slate-100 dark:bg-slate-700 text-slate-500 hover:text-primary-600 hover:bg-white border-2 border-transparent hover:border-primary-100 rounded-xl transition-all shadow-sm" disabled={isUploading || draft.sending || !activeChannel} title="发送文件"><Paperclip className="w-5 h-5" /></button>
                     <input type="file" id="fileInput" ref={fileInputRef} className="hidden" onChange={handleFileUpload} />
                     <div className="flex-1 bg-slate-100 dark:bg-slate-700/50 rounded-2xl border-2 border-slate-200 dark:border-slate-600 focus-within:border-primary-500 focus-within:bg-white dark:focus-within:bg-slate-700 transition-all shadow-inner overflow-hidden">
-                        <textarea value={newMessage} onChange={e => setNewMessage(e.target.value)} onKeyDown={e => { if(e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSendMessage(); } }} onPaste={handlePaste} placeholder={isUploading ? "文件正在极速同步..." : "输入消息内容 (Shift+Enter换行)..."} className="w-full bg-transparent border-none focus:ring-0 p-4 max-h-40 min-h-[48px] resize-none text-base md:text-sm dark:text-white dark:placeholder-slate-500 placeholder:text-slate-400 font-medium" rows={1} />
+                        <textarea disabled={draft.sending || !activeChannel} value={newMessage} onChange={e => setNewMessage(e.target.value)} onKeyDown={e => { if(e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode!==229 && !window.matchMedia('(pointer: coarse)').matches) { e.preventDefault(); handleSendMessage(); } }} onPaste={handlePaste} placeholder={isUploading ? "上传中…" : "输入消息"} className="w-full bg-transparent border-none focus:ring-0 p-4 max-h-40 min-h-[48px] resize-none text-base md:text-sm dark:text-white dark:placeholder-slate-500 placeholder:text-slate-400 font-medium" rows={1} />
                     </div>
-                    <button onClick={handleSendMessage} disabled={(!newMessage.trim() && attachments.length === 0) || isUploading} className="p-4 bg-primary-600 text-white rounded-2xl hover:bg-primary-700 disabled:opacity-50 disabled:grayscale disabled:cursor-not-allowed shadow-xl shadow-primary-500/20 transition-all active:scale-90 hover:translate-y-[-2px]"><Send className="w-6 h-6 md:w-5 md:h-5" /></button>
+                    <button aria-label="发送消息" onClick={handleSendMessage} disabled={draft.sending || !activeChannel || (!newMessage.trim() && attachments.length === 0) || isUploading} className="p-4 bg-primary-600 text-white rounded-2xl hover:bg-primary-700 disabled:opacity-50 disabled:grayscale disabled:cursor-not-allowed shadow-xl shadow-primary-500/20 transition-all active:scale-90 hover:translate-y-[-2px]"><Send className="w-6 h-6 md:w-5 md:h-5" /></button>
                 </div>
             </div>
         </div>
@@ -716,6 +798,21 @@ const TeamChat: React.FC<TeamChatProps> = ({
                 <div className="bg-white dark:bg-slate-800 w-full max-w-md rounded-[2.5rem] p-10 shadow-2xl animate-in zoom-in-95 max-h-[90vh] overflow-y-auto border border-slate-200 dark:border-slate-700">
                     <div className="flex justify-between items-center mb-10 border-b dark:border-slate-700 pb-6 transition-all"><h3 className="text-2xl font-black text-slate-800 dark:text-white">{showCreateGroup ? '创建新协作群组' : '群组成员管理'}</h3><button onClick={() => { setShowCreateGroup(false); setShowManageMembers(false); }} className="p-2 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-colors"><X className="w-6 h-6 text-slate-500" /></button></div>
                     <div className="space-y-6">
+                        {showManageMembers && isChannelCreator && activeChannel?.type === 'Group' && onUpdateChannel && (
+                            <label className="block text-sm font-semibold">移交群主
+                                <select className="mt-2 block min-h-11 w-full rounded-xl border p-2 dark:bg-slate-900" value="" onChange={e=>{
+                                    const next = users.find(u=>u.id===e.target.value);
+                                    if (!next || !confirm('确定将群主移交给'+next.nickname+'？未保存的成员调整不会生效。')) return;
+                                    onUpdateChannel({...activeChannel,creatorId:next.id});
+                                    setShowManageMembers(false);
+                                }}>
+                                    <option value="">选择已有群成员</option>
+                                    {users.filter(u=>u.id!==currentUser.id && activeChannel.participants?.includes(u.id) &&
+                                        (u.isDefaultAdmin || u.role==='Admin' || u.permission==='ReadWrite'))
+                                        .map(u=><option key={u.id} value={u.id}>{u.nickname}</option>)}
+                                </select>
+                            </label>
+                        )}
                         {showCreateGroup && (<div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">群组显示名称 *</label><input className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl px-5 py-4 outline-none focus:border-primary-500 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-black shadow-inner" value={newGroupName} onChange={e => setNewGroupName(e.target.value)} placeholder="例如: 工程二部技术讨论组" /></div>)}
                         <div>
                             <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3">
@@ -740,7 +837,7 @@ const TeamChat: React.FC<TeamChatProps> = ({
                                                 onClick={() => { if (isSelected) setSelectedMembers(prev => prev.filter(id => id !== user.id)); else setSelectedMembers(prev => [...prev, user.id]); }}
                                             >
                                                 <div className="relative">
-                                                    <div className="w-10 h-10 rounded-xl bg-white dark:bg-slate-700 border-2 border-transparent group-hover:border-primary-200 overflow-hidden shadow-sm transition-all"><img src={user.avatar} loading="lazy" decoding="async" className="w-full h-full object-cover"/></div>
+                                                    <div className="w-10 h-10 rounded-xl bg-white dark:bg-slate-700 border-2 border-transparent group-hover:border-primary-200 overflow-hidden shadow-sm transition-all"><Avatar url={user.avatar} name={user.nickname}/></div>
                                                     <StatusDot userId={user.id} />
                                                 </div>
                                                 <div className="min-w-0 flex-1 transition-all">

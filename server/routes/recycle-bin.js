@@ -16,6 +16,11 @@ function requireAdministrator(req, res, next) {
   next();
 }
 
+function requireDefaultAdministrator(req, res, next) {
+  if (!req.authUser.isDefaultAdmin) return res.status(403).json({ error: '需要超级管理员权限' });
+  next();
+}
+
 function sendServiceError(res, error) {
   const status = error.statusCode || 500;
   res.status(status).json({
@@ -23,16 +28,17 @@ function sendServiceError(res, error) {
   });
 }
 
-export function createRecycleBinRouter({ pool }) {
+export function createRecycleBinRouter({ pool, verifyUploads }) {
   const router = express.Router();
 
   router.post(
     '/recycle_bin/restore/:id',
     requireAuth,
+    requireAdministrator,
     async (req, res) => {
       try {
-        const restored = await restoreRecycleItem(pool, req.params.id);
-        res.json({ success: true, record: restored });
+        await restoreRecycleItem(pool, req.params.id, req.authUser, verifyUploads);
+        res.json({ success: true });
       } catch (error) {
         sendServiceError(res, error);
       }
@@ -42,7 +48,7 @@ export function createRecycleBinRouter({ pool }) {
   router.delete(
     '/recycle_bin/empty/all',
     requireAuth,
-    requireAdministrator,
+    requireDefaultAdministrator,
     async (_req, res) => {
       try {
         const deleted = await emptyRecycleBin(pool);
@@ -56,7 +62,7 @@ export function createRecycleBinRouter({ pool }) {
   router.delete(
     '/recycle_bin/:id',
     requireAuth,
-    requireAdministrator,
+    requireDefaultAdministrator,
     async (req, res) => {
       try {
         const deleted = await permanentlyDeleteRecycleItem(pool, req.params.id);

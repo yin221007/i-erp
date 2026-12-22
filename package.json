@@ -1,7 +1,7 @@
 {
   "name": "i-erp",
   "private": true,
-  "version": "1.12.10",
+  "version": "1.12.11",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"
@@ -25,13 +25,13 @@
     "mailparser": "^3.9.14",
     "multer": "^2.2.0",
     "mysql2": "^3.6.0",
-    "nodemailer": "^9.0.3",
+    "nodemailer": "10.6.10",
     "pdfjs-dist": "5.4.624",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "recharts": "^2.10.3",
     "sanitize-html": "^2.17.5",
-    "sharp": "0.35.3",
+    "sharp": "0.35.6",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
@@ -49,6 +49,6 @@
   },
   "overrides": {
     "deepmerge-ts": "8.0.1",
-    "qs": "6.16.0"
+    "qs": "6.17.2"
   }
 }

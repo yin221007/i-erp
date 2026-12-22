@@ -82,6 +82,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     <>
       {/* Background Overlay - Mobile */}
       <div
+        data-ierp-sidebar-backdrop
         className={`fixed inset-0 bg-slate-950/60 z-30 md:hidden backdrop-blur-sm transition-opacity duration-300 ${isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
         onClick={onClose}
       />

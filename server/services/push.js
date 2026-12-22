@@ -40,9 +40,21 @@ async function sendJson(fetchImpl, url, body) {
     signal: AbortSignal.timeout(10_000)
   });
   if (!response.ok) {
-    throw pushError('Push provider rejected the message', 502);
+    const error = pushError('Push provider rejected the message', 502);
+    // 只重试明确被限流或暂不可用的通道。超时可能已投递，不自动重发。
+    error.retryable = [429,503].includes(response.status);
+    throw error;
   }
   return response;
+}
+
+// 机器人可能在 HTTP 200 响应中返回业务拒绝，不能记作投递成功。
+async function sendWebhook(fetchImpl,url,body) {
+  const response = await sendJson(fetchImpl,url,body);
+  const data = await response.json().catch(()=>null);
+  if (data?.errcode !== 0 && data?.errcode !== '0') {
+    throw pushError('Webhook rejected the message or returned an invalid response',502);
+  }
 }
 
 async function sendPushPlus(fetchImpl, body) {
@@ -91,7 +103,7 @@ export function createPushService({ fetchImpl = globalThis.fetch } = {}) {
         pathPrefix: '/cgi-bin/webhook/send',
         label: 'WeCom'
       });
-      await sendJson(fetchImpl, url, {
+      await sendWebhook(fetchImpl, url, {
         msgtype: 'markdown',
         markdown: { content: `### ${title}\n${content}` }
       });
@@ -113,7 +125,7 @@ export function createPushService({ fetchImpl = globalThis.fetch } = {}) {
         url.searchParams.set('timestamp', String(timestamp));
         url.searchParams.set('sign', signature);
       }
-      await sendJson(fetchImpl, url, {
+      await sendWebhook(fetchImpl, url, {
         msgtype: 'markdown',
         markdown: { title, text: `### ${title}\n${content}` }
       });
@@ -137,7 +149,15 @@ export function createPushService({ fetchImpl = globalThis.fetch } = {}) {
       if (String(config.wecomWebhook || '').trim()) providers.push('WeCom');
       if (String(config.dingtalkWebhook || '').trim()) providers.push('DingTalk');
       await Promise.all(
-        providers.map(type => send(type, config, message))
+        providers.map(async type => {
+          try {
+            await send(type, config, message);
+          } catch (error) {
+            if (!error.retryable) throw error;
+            await new Promise(resolve => setTimeout(resolve,1000));
+            await send(type, config, message);
+          }
+        })
       );
     }
   };

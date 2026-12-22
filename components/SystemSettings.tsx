@@ -1,3 +1,6 @@
+import ServiceHealth from './ServiceHealth';
+import BackupPolicy from './BackupPolicy';
+import { backupHealth } from '../lib/backup-health.js';
 
 import React, { useEffect, useState, useRef } from 'react';
 import { AppSettings, BackupSnapshot, MaintenanceJob } from '../types';
@@ -89,6 +92,8 @@ const SystemSettings: React.FC<SystemSettingsProps> = ({ isOpen, onClose, settin
   });
   const [backups, setBackups] = useState<BackupSnapshot[]>([]);
   const [maintenanceJobs, setMaintenanceJobs] = useState<MaintenanceJob[]>([]);
+  const health = backupHealth(backups);
+  const [catalogOffline, setCatalogOffline] = useState(false);
   const [isLoadingBackups, setIsLoadingBackups] = useState(false);
   const [maintenanceFeedback, setMaintenanceFeedback] = useState('');
   const [maintenanceOperation, setMaintenanceOperation] = useState<'backup' | 'restore' | null>(null);
@@ -105,6 +110,7 @@ const SystemSettings: React.FC<SystemSettingsProps> = ({ isOpen, onClose, settin
       apiJson<{ jobs: MaintenanceJob[] }>(`${API_URL}/backup/jobs`)
     ]);
     setBackups(catalog.backups);
+    setCatalogOffline(false);
     setMaintenanceJobs(jobs.jobs);
   };
 
@@ -160,13 +166,13 @@ const SystemSettings: React.FC<SystemSettingsProps> = ({ isOpen, onClose, settin
     setMaintenanceFeedback('');
     loadBackupCenter()
       .catch(() => {
-        if (active) setMaintenanceFeedback('无法读取服务器备份状态。');
+        if (active) { setCatalogOffline(true); setMaintenanceFeedback('无法读取服务器备份状态。'); }
       })
       .finally(() => {
         if (active) setIsLoadingBackups(false);
       });
     const timer = window.setInterval(() => {
-      loadBackupCenter().catch(() => {});
+      loadBackupCenter().catch(() => { if (active) setCatalogOffline(true); });
     }, 3000);
     return () => {
       active = false;
@@ -351,28 +357,29 @@ const SystemSettings: React.FC<SystemSettingsProps> = ({ isOpen, onClose, settin
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm p-4">
-      <div className="bg-white dark:bg-slate-800 w-full max-w-2xl rounded-3xl p-6 md:p-8 shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[90vh] overflow-hidden transition-all">
-        <div className="flex justify-between items-center mb-8 border-b border-slate-100 dark:border-slate-700 pb-5 shrink-0">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-sm md:p-4">
+      <div role="dialog" aria-label="系统设置" aria-modal="true" className="bg-white dark:bg-slate-800 w-full max-w-2xl md:rounded-3xl px-4 py-3 md:p-8 shadow-2xl animate-in zoom-in-95 flex flex-col h-[100dvh] md:h-auto md:max-h-[90vh] overflow-hidden transition-all">
+        <div className="flex justify-between items-center mb-2 md:mb-8 border-b border-slate-100 dark:border-slate-700 pb-2 md:pb-5 shrink-0">
           <div className="flex items-center gap-3">
              <div className="p-2 bg-primary-50 dark:bg-primary-900/30 rounded-xl"><Sparkles className="w-6 h-6 text-primary-600" /></div>
 	             <div>
 	               <h3 className="text-xl font-black text-slate-800 dark:text-white uppercase tracking-tight">ERP 全局控制中心</h3>
 	               <p className="mt-1 text-[10px] font-black uppercase tracking-widest text-slate-400">
 	                 当前版本 v{APP_VERSION}
+                     <span className="block text-xs break-all">构建批次 {(import.meta as ImportMeta & {env?:{VITE_IERP_BUILD?:string}}).env?.VITE_IERP_BUILD || '本地开发版'}</span>
 	               </p>
 	             </div>
           </div>
-          <button onClick={onClose} className="p-2 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-colors"><X className="w-6 h-6 text-slate-500" /></button>
+          <button aria-label="关闭设置" onClick={onClose} className="p-2 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-colors"><X className="w-6 h-6 text-slate-500" /></button>
         </div>
 
-        <div className="flex gap-2 mb-6 bg-slate-50 dark:bg-slate-900/50 p-1 rounded-2xl shrink-0 overflow-x-auto no-scrollbar">
-            <button onClick={() => setActiveSettingsTab('visual')} className={`flex-1 py-2 px-4 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${activeSettingsTab === 'visual' ? 'bg-white dark:bg-slate-800 text-primary-600 shadow-sm' : 'text-slate-400'}`}>品牌视觉与域名</button>
-            <button onClick={() => setActiveSettingsTab('data')} className={`flex-1 py-2 px-4 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${activeSettingsTab === 'data' ? 'bg-white dark:bg-slate-800 text-primary-600 shadow-sm' : 'text-slate-400'}`}>数据维护</button>
-            <button onClick={() => setActiveSettingsTab('ai')} className={`flex-1 py-2 px-4 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${activeSettingsTab === 'ai' ? 'bg-white dark:bg-slate-800 text-primary-600 shadow-sm' : 'text-slate-400'}`}>AI 配置</button>
+        <div className="flex gap-1 mb-3 md:mb-6 bg-slate-50 dark:bg-slate-900/50 p-1 rounded-2xl shrink-0 overflow-x-auto no-scrollbar">
+            <button onClick={() => setActiveSettingsTab('visual')} className={`flex-1 py-2 px-1 md:px-4 rounded-xl text-xs font-black uppercase tracking-widest transition-all ${activeSettingsTab === 'visual' ? 'bg-white dark:bg-slate-800 text-primary-600 shadow-sm' : 'text-slate-400'}`}>品牌视觉与域名</button>
+            <button onClick={() => setActiveSettingsTab('data')} className={`flex-1 py-2 px-1 md:px-4 rounded-xl text-xs font-black uppercase tracking-widest transition-all ${activeSettingsTab === 'data' ? 'bg-white dark:bg-slate-800 text-primary-600 shadow-sm' : 'text-slate-400'}`}>数据维护</button>
+            <button onClick={() => setActiveSettingsTab('ai')} className={`flex-1 py-2 px-1 md:px-4 rounded-xl text-xs font-black uppercase tracking-widest transition-all ${activeSettingsTab === 'ai' ? 'bg-white dark:bg-slate-800 text-primary-600 shadow-sm' : 'text-slate-400'}`}>AI 配置</button>
         </div>
 
-        <div className="overflow-y-auto flex-1 pr-2 space-y-10 custom-scrollbar min-h-0">
+        <div className="overflow-y-auto flex-1 md:pr-2 space-y-10 custom-scrollbar min-h-0">
           {activeSettingsTab === 'visual' && (
             <section className="animate-in fade-in slide-in-from-left-2 space-y-8">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -406,15 +413,15 @@ const SystemSettings: React.FC<SystemSettingsProps> = ({ isOpen, onClose, settin
 
           {activeSettingsTab === 'data' && (
             <section className="animate-in fade-in slide-in-from-bottom-2 pb-6 space-y-6">
-              <div className="rounded-[2rem] border-2 border-orange-100 bg-orange-50 p-6 dark:border-orange-900/50 dark:bg-orange-950/20">
+              <div className="rounded-2xl border border-orange-100 bg-orange-50 p-3 md:p-6 dark:border-orange-900/50 dark:bg-orange-950/20">
                 <div className="flex items-start gap-4">
-                  <div className="rounded-2xl border border-orange-200 bg-white p-3 shadow-sm dark:bg-slate-900">
+                  <div className="hidden md:block rounded-2xl border border-orange-200 bg-white p-3 shadow-sm dark:bg-slate-900">
                     <Database className="h-6 w-6 text-orange-600" />
                   </div>
                   <div className="min-w-0 flex-1">
                     <h5 className="font-black tracking-widest text-slate-800 dark:text-white">管理员备份与恢复中心</h5>
                     <p className="mt-1 text-xs font-medium leading-relaxed text-orange-700 dark:text-orange-400">
-                      所有任务由群晖宿主机执行。恢复前会停写、创建回滚快照并校验数据，失败自动恢复原状态。
+                      恢复数据前将暂停写入并校验回滚快照。
                     </p>
                   </div>
                   <button
@@ -434,6 +441,14 @@ const SystemSettings: React.FC<SystemSettingsProps> = ({ isOpen, onClose, settin
                 </div>
               </div>
 
+              <BackupPolicy latest={health.latest}/>
+              <ServiceHealth/>
+              {!isLoadingBackups && <div role="status" className={`rounded-2xl border p-4 text-sm leading-7 ${catalogOffline || health.invalid>0 || !health.latest ? 'bg-red-50 text-red-900 border-red-200' : 'bg-emerald-50 text-emerald-900 border-emerald-200'}`}>
+                <strong>{catalogOffline ? '备份状态刷新失败，以下为上次结果' : !health.latest ? '尚未发现有效常规备份' : '备份目录检查'}</strong>
+                <p>最近有效目录　{health.latest ? new Date(health.latest).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai'}) : '未发现'}</p>
+                <p>异常目录 {health.invalid} 个 · {health.drilled ? '有通过恢复演练的副本，详见下方标记' : '目录中未发现恢复演练标记'}</p>
+                <p>目录检查不能代替文件校验和隔离恢复。手动和升级快照不计入调度。</p>
+              </div>}
               {maintenanceFeedback && (
                 <p className="rounded-2xl bg-slate-100 px-4 py-3 text-xs font-bold text-slate-600 dark:bg-slate-900 dark:text-slate-300">
                   {maintenanceFeedback}
@@ -725,10 +740,10 @@ const SystemSettings: React.FC<SystemSettingsProps> = ({ isOpen, onClose, settin
           </div>
         )}
 
-        <div className="flex justify-end gap-4 mt-8 pt-6 border-t border-slate-100 dark:border-slate-700 shrink-0">
-          <button onClick={onClose} className="px-8 py-3 text-slate-400 font-black uppercase tracking-widest text-xs hover:text-slate-600 transition-colors">{activeSettingsTab === 'visual' ? '取消' : '关闭'}</button>
+        <div className="flex justify-end gap-4 mt-2 pt-2 md:mt-8 md:pt-6 border-t border-slate-100 dark:border-slate-700 shrink-0">
+          <button onClick={onClose} className="whitespace-nowrap px-3 md:px-8 py-3 text-slate-400 font-black uppercase tracking-widest text-xs hover:text-slate-600 transition-colors">{activeSettingsTab === 'visual' ? '取消' : '关闭'}</button>
           {activeSettingsTab === 'visual' && (
-            <button onClick={handleSaveSettings} className="px-12 py-3 bg-primary-600 text-white hover:bg-primary-700 rounded-2xl text-xs font-black shadow-2xl shadow-primary-500/30 flex items-center gap-3 transition-all active:scale-95 uppercase tracking-widest"><Save className="w-5 h-5" /> 应用全局修改</button>
+            <button onClick={handleSaveSettings} className="px-3 md:px-12 py-3 bg-primary-600 text-white hover:bg-primary-700 rounded-2xl text-xs font-black shadow-2xl shadow-primary-500/30 flex items-center gap-3 transition-all active:scale-95 uppercase tracking-widest"><Save className="w-5 h-5" /> 应用全局修改</button>
           )}
         </div>
       </div>

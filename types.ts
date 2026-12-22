@@ -49,6 +49,8 @@ export interface WorkflowNode {
 }
 
 export interface Project {
+  revision?: number;
+  managerId?: string | null;
   id: string;
   name: string;
   code: string;
@@ -158,6 +160,7 @@ export type ProjectMediaPhase = typeof PROJECT_MEDIA_PHASES[number];
 export type ProjectMediaType = 'image' | 'video';
 
 export interface ArchiveItem {
+  revision?: number;
   id: string;
   title: string;
   category: ArchiveCategory;
@@ -197,6 +200,7 @@ export interface ProductionUnit {
 }
 
 export interface ProductionSourceCell {
+  excel?: { t: 'n' | 'b' | 'e' | 's'; v?: number | boolean | string; f?: string; z?: string };
   column: number;
   text: string;
   colSpan?: number;
@@ -204,12 +208,17 @@ export interface ProductionSourceCell {
 }
 
 export interface ProductionSourceRow {
+  group?: boolean;
+  nameColumn?: number;
+  removed?: boolean;
   cells: ProductionSourceCell[];
   header?: boolean;
   itemId?: string;
 }
 
 export interface ProductionSourceTable {
+  omittedColumns?: number[];
+  origin?: { r: number; c: number };
   id: string;
   title: string;
   fileName: string;
@@ -218,6 +227,7 @@ export interface ProductionSourceTable {
 }
 
 export interface ProductionItemDetails {
+  shipmentBatches?: {date: string; quantity: number}[];
   sourcing?: 'InHouse' | 'Outsourced';
   outsourcedInstallation?: boolean;
   shipmentDate?: string;
@@ -225,6 +235,7 @@ export interface ProductionItemDetails {
 }
 
 export interface ProjectProduction {
+  revision?: number;
   id: string;
   projectId: string;
   projectName: string;
@@ -236,7 +247,24 @@ export interface ProjectProduction {
   createdAt?: string;
 }
 
+export interface ReceiptEntry {
+  id:string;
+  date:string;
+  kind:'receipt'|'reversal';
+  cents:number;
+  note:string;
+  reference:string;
+  reverses:string|null;
+  actor:string;
+  actorId:string;
+  createdAt:string;
+}
+
 export interface PaymentRecord {
+  openingCents?:number;
+  receiptLedger?:ReceiptEntry[];
+  revision?: number;
+  canEdit?: boolean;
   id: string;
   projectId?: string; 
   projectName: string;
@@ -393,6 +421,8 @@ export interface ApprovalTemplate {
 }
 
 export interface Approval {
+  revision?:number;
+  lastReminder?:{at:string;reviewers:string[]};
   id: string;
   title: string;
   type: ApprovalType;

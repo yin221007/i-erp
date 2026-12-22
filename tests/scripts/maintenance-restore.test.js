@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const restoreUrl = new URL(
   '../../scripts/maintenance-restore.sh',
@@ -14,8 +16,8 @@ test('guarded restore follows the verified destructive phase order', async () =>
     '# PHASE 1: verify_selected_snapshot',
     '# PHASE 2: run_restore_drill',
     '# PHASE 3: start_maintenance_response',
-    '# PHASE 4: create_pre_restore_backup',
-    '# PHASE 5: stop_application',
+    '# PHASE 4: stop_application',
+    '# PHASE 5: create_pre_restore_backup',
     '# PHASE 6: restore_database',
     '# PHASE 7: restore_uploads',
     '# PHASE 8: start_application',
@@ -184,4 +186,59 @@ test('maintenance restore script is valid Bash syntax', () => {
     encoding: 'utf8'
   });
   assert.equal(result.status, 0, result.stderr);
+});
+
+test('rollback stops before any overwrite when the current database dump fails', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'ierp-rollback-test-'));
+  try {
+    await copyFile(new URL('../../scripts/rollback.sh', import.meta.url), join(directory, 'rollback.sh'));
+    await writeFile(join(directory, 'deploy-lib.sh'), `
+require_env() { :; }
+require_command() { :; }
+log() { :; }
+die() { echo "$1" >&2; exit 1; }
+verify_snapshot() { echo verified; }
+confirm_gate() { :; }
+docker() { echo ierp-green-backend; }
+compose_with_clean_env_file() { echo stopped; }
+db_dump() { echo partial; return 1; }
+db_client() { echo unexpected-overwrite; return 1; }
+`);
+    const existingFile = join(directory, 'deploy-lib.sh');
+    const result = spawnSync('/bin/bash', [join(directory, 'rollback.sh')], {
+      encoding: 'utf8',
+      env: { ...process.env, BACKUP_ROOT: directory, ROLLBACK_SNAPSHOT: 'local-fixture',
+        DB_NAME: 'test_erp', OLD_COMPOSE_FILE: existingFile, OLD_ENV_FILE: existingFile }
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /verified\nstopped/);
+    assert.match(result.stderr, /Current database could not be preserved/);
+    assert.doesNotMatch(result.stdout, /unexpected-overwrite/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('automatic rollback only reopens writes after both database and uploads recover', async () => {
+  const source = await readFile(restoreUrl, 'utf8');
+  const rollback = source.slice(source.indexOf('automatic_rollback()'), source.indexOf('trap automatic_rollback EXIT'));
+  for (const failingStep of ['database', 'uploads', 'none']) {
+    const scenario = [
+      rollback, 'completed=0; maintenance_started=1; frontend_stopped=1; destructive_started=1; pre_restore_snapshot=test',
+      'write_status() { echo "$2"; }', 'stop_application() { return 0; }',
+      'start_maintenance_response() { echo isolated; }', 'cleanup_upload_quarantines() { return 0; }',
+      'restore_database_from_snapshot() { test "$1" = test && test "$FAIL_STEP" != database; }',
+      'restore_uploads_from_snapshot() { test "$1" = test && test "$FAIL_STEP" != uploads; }',
+      'start_application() { echo backend; }', 'resume_public_application() { echo reopen; }',
+      'false', 'automatic_rollback'
+    ].join('\n');
+    const result = spawnSync('/bin/bash', ['-c', scenario], { encoding: 'utf8', env: { FAIL_STEP: failingStep } });
+    assert.equal(result.status, 1);
+    if (failingStep === 'none') {
+      assert.match(result.stdout, /backend\nreopen\nrolled_back/);
+    } else {
+      assert.match(result.stdout, /rollback_failed/);
+      assert.doesNotMatch(result.stdout, /backend|reopen/);
+    }
+  }
 });

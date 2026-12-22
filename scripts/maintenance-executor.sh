@@ -16,20 +16,28 @@ QUEUE_ROOT="${MAINTENANCE_QUEUE_PATH:?Set MAINTENANCE_QUEUE_PATH}"
 APP_COMPOSE_FILE="${IERP_APP_COMPOSE_FILE:-$IERP_RELEASE_ROOT/deploy/docker-compose.green.yml}"
 BACKUP_COMPOSE_FILE="${IERP_BACKUP_COMPOSE_FILE:-$IERP_RELEASE_ROOT/docker-compose.yml}"
 BACKUP_IMAGE="${IERP_BACKUP_IMAGE:-ierp-backup}:${IERP_VERSION:?Set IERP_VERSION}"
-EXECUTOR_LOCK="$QUEUE_ROOT/.executor.lock"
+EXECUTOR_LOCK="$QUEUE_ROOT/.executor.flock"
 
 for directory in pending running completed failed status nonces; do
   mkdir -p "$QUEUE_ROOT/$directory"
 done
 chmod 700 "$QUEUE_ROOT" "$QUEUE_ROOT"/{pending,running,completed,failed,status,nonces}
 
-if ! mkdir "$EXECUTOR_LOCK" 2>/dev/null; then
-  exit 0
+# 内核锁随进程退出释放，断电后无需删除旧锁文件。
+exec 9>"$EXECUTOR_LOCK"
+if command -v flock >/dev/null; then
+  flock -n 9 || { status=$?; [[ "$status" -eq 1 ]] && exit 0; exit "$status"; }
+elif command -v python3 >/dev/null; then
+  # 部分 DSM 没有 flock 命令。子进程锁定父进程持有的同一文件描述符。
+  python3 -c 'import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)' || { status=$?; [[ "$status" -eq 75 ]] && exit 0; exit "$status"; }
+else
+  echo "Maintenance executor requires flock or python3" >&2
+  exit 69
 fi
-cleanup_lock() {
-  rmdir "$EXECUTOR_LOCK" 2>/dev/null || true
-}
-trap cleanup_lock EXIT INT TERM
 
 write_status() {
   local state="$1"
@@ -84,6 +92,24 @@ run_guarded_restore() {
 }
 
 shopt -s nullglob
+# 持有独占锁时，上一进程遗留的 running 记录不能再次执行，尤其是整库恢复。
+for interrupted in "$QUEUE_ROOT"/running/*.json; do
+  job_file="$(basename "$interrupted")"
+  job_id="${job_file%.json}"
+  if [[ "$job_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+    if [[ -f "$QUEUE_ROOT/status/$job_file" ]] && /bin/grep -Eq '"state": "(completed|failed)"' "$QUEUE_ROOT/status/$job_file"; then
+      if /bin/grep -q '"state": "completed"' "$QUEUE_ROOT/status/$job_file"; then
+        mv "$interrupted" "$QUEUE_ROOT/completed/$job_file"
+        continue
+      fi
+    else
+      operation=backup
+      if /bin/grep -Eq '"operation"[[:space:]]*:[[:space:]]*"restore"' "$interrupted"; then operation=restore; fi
+      write_status failed interrupted "Executor interrupted; inspect the previous operation before retrying"
+    fi
+  fi
+  mv "$interrupted" "$QUEUE_ROOT/failed/$job_file"
+done
 pending_jobs=("$QUEUE_ROOT"/pending/*.json)
 (( ${#pending_jobs[@]} > 0 )) || exit 0
 pending_job="${pending_jobs[0]}"

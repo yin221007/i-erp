@@ -64,6 +64,8 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      args:
+        IERP_VERSION: "${IERP_VERSION:?Set immutable IERP_VERSION}"
     container_name: "${GREEN_FRONTEND_CONTAINER:-ierp-green-frontend}"
     restart: unless-stopped
     mem_limit: 256m

@@ -140,6 +140,12 @@ class FakeMigrationDatabase {
       }
     }
 
+    for (const [name, table] of [['projects', this.projects], ['recycle_bin', this.recycleBin]]) {
+      if (normalized.startsWith('UPDATE ' + name + ' SET json_data')) {
+        table.set(parameters[1], JSON.parse(parameters[0]));
+        return [{ affectedRows: 1 }, []];
+      }
+    }
     if (normalized.startsWith('INSERT INTO archives')) {
       const [id, json] = parameters;
       this.archives.set(id, JSON.parse(json));
@@ -402,7 +408,7 @@ test('persistent native sessions use an additive idempotent migration', async ()
     true
   );
   assert.equal(
-    MIGRATION_VERSIONS.at(-1),
+    MIGRATION_VERSIONS.at(-3),
     '014_add_persistent_auth_sessions'
   );
 });
@@ -574,10 +580,31 @@ test('project contract sequence migration counts existing projects by Beijing cr
 });
 
 test('recent additive migrations keep their required order', () => {
-  assert.equal(MIGRATION_VERSIONS.at(-6), '009_backfill_owner_scoped_resources');
-  assert.equal(MIGRATION_VERSIONS.at(-5), '010_backfill_project_attachment_archives');
-  assert.equal(MIGRATION_VERSIONS.at(-4), '011_align_production_primary_keys');
-  assert.equal(MIGRATION_VERSIONS.at(-3), '012_restore_auto_deleted_approval_history');
-  assert.equal(MIGRATION_VERSIONS.at(-2), '013_create_project_contract_sequences');
-  assert.equal(MIGRATION_VERSIONS.at(-1), '014_add_persistent_auth_sessions');
+  assert.deepEqual(MIGRATION_VERSIONS.slice(-8), [
+    '009_backfill_owner_scoped_resources',
+    '010_backfill_project_attachment_archives',
+    '011_align_production_primary_keys',
+    '012_restore_auto_deleted_approval_history',
+    '013_create_project_contract_sequences',
+    '014_add_persistent_auth_sessions',
+    '015_bind_project_managers',
+    '016_upload_owners'
+  ]);
+});
+
+test('migration binds unique project managers once, including projects awaiting restore', async () => {
+  const users = ['唯一', '重名', '重名'].map((nickname, index) => ({
+    id: 'user-' + index, nickname, password: 'scrypt$v1$hash', role: 'User', permission: 'ReadWrite'
+  }));
+  const database = new FakeMigrationDatabase({ users,
+    projects: [{ id: 'known', manager: '唯一' }, { id: 'ambiguous', manager: '重名' }],
+    recycleBin: [{ id: 'r', originalId: 'archived', resourceType: 'projects', data: { id: 'archived', manager: '唯一' } }]
+  });
+  await runMigrations(database);
+  assert.equal(database.projects.get('known').managerId, 'user-0');
+  assert.equal(database.projects.get('ambiguous').managerId, null);
+  assert.equal(database.recycleBin.get('r').data.managerId, 'user-0');
+  database.users.get('user-0').nickname = '改名';
+  await runMigrations(database);
+  assert.equal(database.projects.get('known').managerId, 'user-0');
 });

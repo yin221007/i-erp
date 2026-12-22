@@ -1,6 +1,6 @@
 
 import React, { useState, useMemo, useRef } from 'react';
-import { Project, User, Client, Approval } from '../types';
+import { Project, User, Client } from '../types';
 import { DEPARTMENTS } from '../constants';
 import { Search, Plus, Calendar, Building2, User as UserIcon, ArrowLeft, ArrowRight, Upload, X, Trash2, Edit2, Download, Lock, Filter } from 'lucide-react';
 import { getProjectBusinessStatus, getProjectBusinessStatusLabel } from '../lib/project-status';
@@ -16,7 +16,6 @@ interface ProjectListProps {
   onUpdateProject?: (project: Project) => boolean | Promise<boolean>;
   onDeleteProject: (projectId: string) => void;
   currentUser: User;
-  onAddApproval: (approval: Approval) => void;
 }
 
 const ProjectList: React.FC<ProjectListProps> = ({ 
@@ -29,8 +28,7 @@ const ProjectList: React.FC<ProjectListProps> = ({
   onAddProject, 
   onUpdateProject, 
   onDeleteProject, 
-  currentUser,
-  onAddApproval
+  currentUser
 }) => {
   const isRegularUser = currentUser.role !== 'Admin';
   
@@ -104,9 +102,8 @@ const ProjectList: React.FC<ProjectListProps> = ({
 
       let list = projects
           .filter(p => (managerToFilter === 'all' || p.manager === managerToFilter) && (
-              p.name.toLowerCase().includes(searchTerm.toLowerCase()) || 
-              p.code.toLowerCase().includes(searchTerm.toLowerCase()) || 
-              p.clientName.toLowerCase().includes(searchTerm.toLowerCase())
+              [p.name,p.code,p.clientName,p.manager].some(value =>
+                value?.toLowerCase().includes(searchTerm.trim().toLowerCase()))
           ));
           
       return list.sort((a, b) => {
@@ -192,44 +189,7 @@ const ProjectList: React.FC<ProjectListProps> = ({
 
   const handleRemoveProject = (e: React.MouseEvent, project: Project) => {
       e.stopPropagation();
-      const isOwner = project.manager === currentUser.nickname;
-      const isSuperAdmin = currentUser.isDefaultAdmin;
-      const createdAt = new Date(project.createdAt || new Date().toISOString());
-      const hoursDiff = (new Date().getTime() - createdAt.getTime()) / (1000 * 60 * 60);
-
-      if (isSuperAdmin || (isOwner && hoursDiff < 24)) {
-          if (window.confirm(`警告：确定要永久删除项目 "${project.name}" 吗？此操作无法撤销。`)) {
-              onDeleteProject(project.id);
-          }
-      } else {
-          if (window.confirm(`该项目已超过 24 小时保护期。为了保障工程数据安全性，删除需要提交申请给超级管理员。是否发起删除申请？`)) {
-              const superAdmin = users.find(u => u.isDefaultAdmin);
-              const nowISO = new Date().toISOString();
-              // Fix: Corrected Approval object structure to match interface definition
-              onAddApproval({
-                  id: Math.random().toString(36).substr(2, 9),
-                  title: `[删除申请] 项目: ${project.name}`,
-                  type: 'Deletion',
-                  applicantId: currentUser.id,
-                  applicantName: currentUser.nickname,
-                  department: currentUser.department,
-                  
-                  strategy: 'OR_SIGN', 
-                  approverIds: [superAdmin?.id || 'u-1'],
-                  approverNamesDisplay: superAdmin?.nickname || '超级管理员',
-
-                  status: 'Pending',
-                  currentContent: `申请删除项目：${project.name} (Code: ${project.code})。`,
-                  currentAttachments: [],
-                  versions: [],
-                  createdAt: nowISO,
-                  updatedAt: nowISO,
-                  relatedId: project.id,
-                  relatedType: 'Project'
-              } as Approval);
-              alert("删除申请已提交。");
-          }
-      }
+      onDeleteProject(project.id);
   };
 
   return (
@@ -255,7 +215,7 @@ const ProjectList: React.FC<ProjectListProps> = ({
               )}
           </div>
 
-          <div className="flex items-center space-x-2 w-full md:w-auto overflow-x-auto no-scrollbar">
+          <div className="erp-tools flex items-center space-x-2 w-full md:w-auto overflow-x-auto no-scrollbar">
             <div className="relative flex-1 md:w-64">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
                 <input 
@@ -317,7 +277,7 @@ const ProjectList: React.FC<ProjectListProps> = ({
                         <div className="w-full bg-slate-100 dark:bg-slate-700 h-1.5 md:h-2.5 mb-4 md:mb-5 rounded-full overflow-hidden shadow-inner"><div className="h-full bg-primary-600 transition-all duration-1000 ease-out" style={{ width: `${project.progress}%` }}></div></div>
                         <div className="flex justify-between items-center text-[10px] md:text-[11px] font-black text-slate-500 uppercase tracking-[0.1em] md:tracking-[0.2em]"><span>进度: {project.progress}%</span><span className="text-primary-600 flex items-center gap-1.5">立即进入 <ArrowRight className="w-3.5 h-3.5 md:w-4 md:h-4" /></span></div>
                         
-                        {(currentUser.isDefaultAdmin || project.manager === currentUser.nickname) && (
+                        {(currentUser.isDefaultAdmin || (project.managerId !== undefined ? project.managerId === currentUser.id : project.manager === currentUser.nickname)) && (
                             <div className="absolute top-4 right-4 md:top-6 md:right-6 flex gap-1.5 md:gap-2 opacity-0 group-hover:opacity-100 transition-all">
                                 <button onClick={(e) => handleOpenProjectModal(e, project)} className="p-1.5 md:p-2 bg-white dark:bg-slate-700 rounded-lg md:rounded-xl shadow-xl text-primary-600 hover:bg-primary-50"><Edit2 className="w-3.5 h-3.5 md:w-4 md:h-4" /></button>
                                 <button onClick={(e) => handleRemoveProject(e, project)} className="p-1.5 md:p-2 bg-white dark:bg-slate-700 rounded-lg md:rounded-xl shadow-xl text-red-500 hover:bg-red-50"><Trash2 className="w-3.5 h-3.5 md:w-4 md:h-4" /></button>

@@ -177,6 +177,35 @@ test('updates require write access to both the stored and submitted project owne
   );
 });
 
+test('linked record ownership cannot substitute for the target project scope', () => {
+  const context = { projects: [
+    { id: 'mine', name: 'Mine', managerId: normalUser.id },
+    { id: 'other', name: 'Other', managerId: 'other-user' }
+  ] };
+  const own = { id: 'record', projectId: 'mine', creatorId: normalUser.id, uploaderId: normalUser.id,
+    userId: normalUser.id, uploader: normalUser.nickname, assignee: normalUser.nickname };
+  for (const resource of ['payments', 'archives', 'schedule']) {
+    assert.equal(canWriteResource(resource, normalUser, own, context), true);
+    assert.equal(canUpdateResource(resource, normalUser, { ...own, projectId: 'other' }, own, context), false);
+  }
+  const previousOwner = { id: 'legacy-document', creatorId: 'other-user', creatorName: normalUser.nickname };
+  assert.deepEqual(filterReadableRecords('docs', normalUser, [previousOwner], context), []);
+});
+
+test('approval resubmission preserves the signed history and draft edits keep it intact', () => {
+  const historical = { version: 1, content: '原申请', attachments: [], outcomes: [
+    { status: 'Returned', approverId: 'auditor', comment: '补资料' }
+  ] };
+  const returned = { id: 'request', type: 'Other', applicantId: normalUser.id, status: 'Returned', versions: [historical] };
+  const draft = { ...returned, status: 'Draft', currentContent: '重新整理' };
+  assert.equal(canUpdateResource('approvals', normalUser, draft, returned), true);
+  const next = { ...draft, status: 'Pending', currentAttachments: [], versions: [
+    { version: 2, content: draft.currentContent, attachments: [], outcomes: [] }, historical
+  ] };
+  assert.equal(canUpdateResource('approvals', normalUser, next, returned), true);
+  assert.equal(canUpdateResource('approvals', normalUser, { ...next, versions: next.versions.slice(0, 1) }, returned), false);
+});
+
 test('user resources never expose password or private credentials', () => {
   const safe = sanitizeResourceRecord('users', {
     id: 'u-2',
@@ -326,4 +355,33 @@ test('approval updates allow only valid applicant edits or current approver outc
   assert.equal(canUpdateResource('approvals', approver, approved, previous), true);
   assert.equal(canUpdateResource('approvals', approver, tamperedContent, previous), false);
   assert.equal(canUpdateResource('approvals', approver, forgedExecution, previous), false);
+});
+
+test('private channel membership applies to administrative and finance accounts', () => {
+  const channel = { id: 'private-1', type: 'Private', participants: [normalUser.id, 'peer'] };
+  const message = { id: 'msg', channelId: channel.id, userId: 'peer' };
+  const context = { channels: [channel] };
+  for (const viewer of [administrator, { ...normalUser, id: 'finance', department: '财务部' }]) {
+    assert.deepEqual(filterReadableRecords('messages', viewer, [message], context), []);
+    assert.deepEqual(filterReadableRecords('channels', viewer, [channel], context), []);
+  }
+  assert.deepEqual(filterReadableRecords('messages', normalUser, [message], context), [message]);
+  assert.equal(canWriteResource('messages', normalUser, message, { ...context, action: 'delete' }), false);
+});
+
+test('project access follows the assigned account after nickname changes', () => {
+  const project = { id: 'kitchen', managerId: normalUser.id, manager: 'Alice' };
+  const owner = { ...normalUser, nickname: '新昵称', role: 'Manager' };
+  const other = { ...normalUser, id: 'other', role: 'Manager' };
+  for (const [user, visible] of [[owner, true], [other, false]]) {
+    const context = { users: [owner, other], projects: [project] };
+    assert.equal(filterReadableRecords('projects', user, [project], context).length, Number(visible));
+    assert.equal(canUpdateResource('projects', user, project, project, context), visible);
+  }
+});
+
+test('recycle bin list contains no recoverable payload or archived attachment links', () => {
+  const item = { id: 'r', name: '归档', data: { value: 'private' }, attachmentLinks: [{ file: {} }] };
+  assert.deepEqual(sanitizeResourceRecord('recycle_bin', item), { id: 'r', name: '归档' });
+  assert.equal(canWriteResource('recycle_bin', ordinaryAdministrator, item, { action: 'update' }), false);
 });

@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
     private fun createWebView(): WebView = WebView(this).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
-        settings.allowFileAccess = true
+        settings.allowFileAccess = false
         settings.allowContentAccess = true
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.mediaPlaybackRequiresUserGesture = true
@@ -111,8 +111,10 @@ class MainActivity : ComponentActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url
                 if (!WebWorkspaceConfig.isInternal(url)) {
-                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
-                        .onFailure { Toast.makeText(this@MainActivity, "无法打开外部链接", Toast.LENGTH_SHORT).show() }
+                    if (request.isForMainFrame && url.scheme in setOf("http", "https", "mailto", "tel")) {
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
+                            .onFailure { Toast.makeText(this@MainActivity, "无法打开外部链接", Toast.LENGTH_SHORT).show() }
+                    }
                     return true
                 }
                 return false
@@ -195,8 +197,9 @@ class MainActivity : ComponentActivity() {
     private fun handleBackNavigation() {
         val closeSidebarScript = """
             (() => {
-              const overlay = Array.from(document.querySelectorAll('div')).find((element) =>
-                element.classList.contains('bg-slate-950/60') &&
+              const dialog = document.querySelector('[role="dialog"] [data-ierp-dismiss]');
+              if (dialog) { if (!dialog.disabled) dialog.click(); return true; }
+              const overlay = Array.from(document.querySelectorAll('[data-ierp-sidebar-backdrop]')).find((element) =>
                 getComputedStyle(element).pointerEvents !== 'none' &&
                 Number.parseFloat(getComputedStyle(element).opacity) > 0
               );
@@ -263,10 +266,12 @@ private class WebDownloadListener(private val context: Context) : DownloadListen
         contentLength: Long
     ) {
         runCatching {
+            val downloadUri = Uri.parse(url)
+            require(WebWorkspaceConfig.isInternal(downloadUri))
             val fileName = NativeDownloadPolicy.safeFileName(
                 android.webkit.URLUtil.guessFileName(url, contentDisposition, mimeType)
             )
-            val request = DownloadManager.Request(Uri.parse(url))
+            val request = DownloadManager.Request(downloadUri)
                 .setMimeType(mimeType)
                 .setTitle(fileName)
                 .setDescription("正在下载 iERP 文件")

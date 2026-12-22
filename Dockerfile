@@ -9,6 +9,9 @@ RUN npm ci
 # 复制所有源代码
 COPY . .
 
+# 将镜像批次直接写入前端，便于判断是否仍在查看旧缓存。
+ARG IERP_VERSION=local
+ENV VITE_IERP_BUILD=$IERP_VERSION
 # 执行生产环境构建
 RUN npm run build
 

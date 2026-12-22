@@ -64,6 +64,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        IERP_VERSION: "${IERP_VERSION:?Set immutable IERP_VERSION}"
     container_name: "ierp-${IERP_COLOR:-blue}-frontend"
     restart: unless-stopped
     mem_limit: 256m
@@ -117,6 +119,7 @@ services:
       DB_PORT: "${DB_PORT:-3306}"
       DB_CLIENT_TLS: "${DB_CLIENT_TLS:-disabled}"
       BACKUP_ROOT: /backups
+      BACKUP_POLICY_DIR: /policy
       UPLOADS_ROOT: /data/uploads
       DEPLOY_ROOT: /data/deploy
       BACKUP_KIND: "${BACKUP_KIND:-daily}"
@@ -127,6 +130,7 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - "${BACKUP_PATH:-/volume2/docker/ierp-backups}:/backups"
+      - "${MAINTENANCE_QUEUE_PATH:?Set MAINTENANCE_QUEUE_PATH}:/policy:ro"
       - "${UPLOADS_PATH:-/volume2/docker/ierp/uploads}:/data/uploads:ro"
       - "${DEPLOY_PATH:-/volume2/docker/ierp}:/data/deploy:ro"
 
@@ -151,6 +155,12 @@ services:
     command:
       - bash
       - scripts/backup-scheduler.sh
+    healthcheck:
+      test: ["CMD", "node", "scripts/backup-health.mjs"]
+      interval: 5m
+      timeout: 30s
+      start_period: 15m
+      retries: 2
     environment:
       DB_HOST: "${DB_HOST:?Set DB_HOST}"
       DB_USER: "${DB_USER:?Set DB_USER}"
@@ -159,6 +169,7 @@ services:
       DB_PORT: "${DB_PORT:-3306}"
       DB_CLIENT_TLS: "${DB_CLIENT_TLS:-disabled}"
       BACKUP_ROOT: /backups
+      BACKUP_POLICY_DIR: /policy
       UPLOADS_ROOT: /data/uploads
       DEPLOY_ROOT: /data/deploy
       BACKUP_CAPACITY_BYTES: "536870912000"
@@ -166,10 +177,12 @@ services:
       MIN_FREE_PERCENT: "${MIN_FREE_PERCENT:-10}"
       BACKUP_SCHEDULE_MORNING: "${BACKUP_SCHEDULE_MORNING:-06:30}"
       BACKUP_SCHEDULE_EVENING: "${BACKUP_SCHEDULE_EVENING:-18:30}"
-      BACKUP_POLL_SECONDS: "${BACKUP_POLL_SECONDS:-300}"
+      BACKUP_INTERVAL_HOURS: "${BACKUP_INTERVAL_HOURS:-3}"
+      BACKUP_POLL_SECONDS: "${BACKUP_POLL_SECONDS:-60}"
       TZ: Asia/Shanghai
     volumes:
       - "${BACKUP_PATH:-/volume2/docker/ierp-backups}:/backups"
+      - "${MAINTENANCE_QUEUE_PATH:?Set MAINTENANCE_QUEUE_PATH}:/policy:ro"
       - "${UPLOADS_PATH:-/volume2/docker/ierp/uploads}:/data/uploads:ro"
       - "${DEPLOY_PATH:-/volume2/docker/ierp}:/data/deploy:ro"
 

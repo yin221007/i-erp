@@ -33,15 +33,9 @@ test('chat keeps five-second message refresh without polling unrelated modules',
     lastGlobalPollAt: POLL_TICK_MILLISECONDS
   });
 
-  assert.deepEqual(plan.resources, [
-    'messages',
-    'channels',
-    'announcements',
-    'users',
-    'projects'
-  ]);
-  assert.equal(plan.resources.includes('archives'), false);
-  assert.equal(plan.resources.includes('payments'), false);
+  assert.deepEqual(plan.resources, ['messages', 'channels']);
+  const global = getPollPlan({ activeView: 'chat', now: GLOBAL_POLL_INTERVAL_MILLISECONDS });
+  assert.deepEqual(global.resources, ['messages', 'channels', 'users', 'announcements', 'projects']);
 });
 
 test('global identity and announcements refresh once per minute with deduplication', () => {

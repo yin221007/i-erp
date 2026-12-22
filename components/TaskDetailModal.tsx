@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { WorkflowNode, TaskStatus, Attachment, Memo, ArchiveItem, ArchiveCategory, User } from '../types';
+import { WorkflowNode, TaskStatus, Attachment, Memo, ArchiveCategory, User } from '../types';
 import { X, Upload, File as FileIcon, Send, Trash2, CheckCircle, Clock, AlertTriangle, FolderInput, Edit2, Save, Loader2, User as UserIcon, Calendar, CheckCircle2, History, FileText, RefreshCw } from 'lucide-react';
 import { formatBeijingTime } from '../constants';
 import { API_URL, apiFetch } from '../lib/api';
@@ -9,7 +9,7 @@ interface TaskDetailModalProps {
   isOpen: boolean;
   onClose: () => void;
   onUpdate: (updatedNode: WorkflowNode) => boolean | Promise<boolean>;
-  onAddArchive: (archive: ArchiveItem) => boolean | Promise<boolean>;
+  onAddAttachment: (projectId: string, nodeId: string, attachment: Attachment) => Promise<void>;
   onDeleteArchive: (
     archiveId: string,
     context?: {
@@ -18,13 +18,12 @@ interface TaskDetailModalProps {
       attachment: Attachment;
     }
   ) => void;
-  projectName: string;
   projectId: string; 
   currentUser: User;
   users?: User[]; 
 }
 
-const TaskDetailModal: React.FC<TaskDetailModalProps> = ({ node, isOpen, onClose, onUpdate, onAddArchive, onDeleteArchive, projectName, projectId, currentUser, users = [] }) => {
+const TaskDetailModal: React.FC<TaskDetailModalProps> = ({ node, isOpen, onClose, onUpdate, onAddAttachment, onDeleteArchive, projectId, currentUser, users = [] }) => {
   const [activeTab, setActiveTab] = useState<'details' | 'files' | 'memos'>('details');
   const [newMemo, setNewMemo] = useState('');
   const [uploadCategory, setUploadCategory] = useState<ArchiveCategory>('Drawing');
@@ -72,21 +71,20 @@ const TaskDetailModal: React.FC<TaskDetailModalProps> = ({ node, isOpen, onClose
       onUpdate({ ...node, status }); 
   };
   
-  const handleSaveDescription = () => { 
-      onUpdate({ ...node, description: editDescText }); 
-      setIsEditingDesc(false); 
+  const handleSaveDescription = async () => {
+      if (await onUpdate({ ...node, description: editDescText })) setIsEditingDesc(false);
   };
 
-  const handleSaveAssignment = () => {
-      onUpdate({ ...node, assignee: assignee, deadline: deadline });
-      setIsEditingAssign(false);
+  const handleSaveAssignment = async () => {
+      if (await onUpdate({ ...node, assignee, deadline })) setIsEditingAssign(false);
   };
 
-  const handleAddMemo = () => {
+  const handleAddMemo = async () => {
     if (!newMemo.trim()) return;
     const memo: Memo = { id: Math.random().toString(36).substr(2, 9), content: newMemo, createdAt: new Date().toISOString(), author: currentUser.nickname };
-    onUpdate({ ...node, memos: [memo, ...node.memos] });
-    setNewMemo('');
+    if (await onUpdate({ ...node, memos: [memo, ...node.memos] })) {
+      setNewMemo(current => current === memo.content ? '' : current);
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -95,7 +93,6 @@ const TaskDetailModal: React.FC<TaskDetailModalProps> = ({ node, isOpen, onClose
       setUploadingCount(prev => prev + 1);
 
       try {
-          const extension = file.name.includes('.') ? file.name.split('.').pop()?.toUpperCase() || 'FILE' : 'FILE';
           const sizeInKB = (file.size / 1024).toFixed(1);
           const sizeStr = Number(sizeInKB) > 1024 ? `${(Number(sizeInKB) / 1024).toFixed(1)} MB` : `${sizeInKB} KB`;
 
@@ -108,7 +105,7 @@ const TaskDetailModal: React.FC<TaskDetailModalProps> = ({ node, isOpen, onClose
           const fileUrl = fileData.url;
 
           const newAttachment: Attachment = {
-            id: Math.random().toString(36).substr(2, 9),
+            id: crypto.randomUUID(),
             name: file.name,
             url: fileUrl,
             uploadDate: new Date().toISOString(),
@@ -117,29 +114,13 @@ const TaskDetailModal: React.FC<TaskDetailModalProps> = ({ node, isOpen, onClose
             category: uploadCategory
           };
           
-          // 先确认正式档案保存成功，再把附件写入流程节点，避免产生只有节点附件、
-          // 没有工程档案的孤立记录。
-          const newArchive: ArchiveItem = {
-              id: newAttachment.id, 
-              title: file.name.split('.')[0], 
-              category: uploadCategory,
-              projectName: projectName,
-              projectId: projectId,
-              fileType: extension as any,
-              size: sizeStr,
-              uploadDate: new Date().toISOString(),
-              uploader: currentUser.nickname,
-              url: fileUrl
-          };
-          const archiveSaved = await onAddArchive(newArchive);
-          if (!archiveSaved) throw new Error('档案保存失败');
-
-          const projectSaved = await onUpdate({
-            ...node,
-            attachments: [...node.attachments, newAttachment]
-          });
-          if (!projectSaved) {
-            throw new Error('档案已保存，但流程节点同步失败，请刷新后重试');
+          try {
+            await onAddAttachment(projectId, node.id, newAttachment);
+          } catch (error) {
+            if (typeof fileData.cleanupToken === 'string') {
+              await apiFetch(fileUrl, { method: 'DELETE', headers: { 'x-upload-cleanup-token': fileData.cleanupToken } }).catch(() => undefined);
+            }
+            throw error;
           }
 
       } catch (error) {

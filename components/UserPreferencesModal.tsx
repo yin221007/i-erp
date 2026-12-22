@@ -568,7 +568,7 @@ const UserPreferencesModal: React.FC<UserPreferencesModalProps> = ({ isOpen, onC
 
         {/* Footer Actions */}
         <div className="flex justify-end gap-5 mt-8 pt-6 border-t border-slate-100 dark:border-slate-700 shrink-0">
-          <button onClick={handleCancel} className="px-8 py-3 text-slate-400 font-black uppercase tracking-[0.2em] text-[10px] hover:text-slate-600 dark:hover:text-slate-300 transition-colors">取消</button>
+          <button onClick={handleCancel} className="px-3 md:px-8 py-3 text-slate-400 font-black uppercase tracking-[0.2em] text-[10px] hover:text-slate-600 dark:hover:text-slate-300 transition-colors">取消</button>
           <button onClick={handleSave} className="px-10 py-4 bg-primary-600 text-white rounded-[1.5rem] hover:bg-primary-700 shadow-xl shadow-primary-500/25 font-black transition-all active:scale-95 flex items-center gap-3 uppercase tracking-widest text-xs border border-white/10 group">
             <Save className="w-5 h-5 group-hover:rotate-12 transition-transform" /> 同步个人配置
           </button>

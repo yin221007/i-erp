@@ -50,7 +50,7 @@ internal object WebWorkspaceConfig {
     private val origin by lazy { Uri.parse(BuildConfig.IERP_ORIGIN) }
 
     fun isInternal(url: Uri): Boolean =
-        url.scheme == origin.scheme && url.host == origin.host &&
+        url.scheme == origin.scheme && url.host == origin.host && url.userInfo == null &&
             (if (url.port == -1) 443 else url.port) == (if (origin.port == -1) 443 else origin.port)
 
     val pageBootstrapScript = """

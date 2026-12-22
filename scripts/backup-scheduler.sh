@@ -38,6 +38,12 @@ if (( morning_minutes >= evening_minutes )); then
 fi
 
 mkdir -p "$BACKUP_ROOT"
+# 未设置间隔的独立安装继续使用原来的早晚两次计划。
+interval="${BACKUP_INTERVAL_HOURS:-0}"
+if [[ ! "$interval" =~ ^(0|1|2|3|4|6|8|12)$ ]]; then
+  printf 'Invalid BACKUP_INTERVAL_HOURS\n' >&2
+  exit 64
+fi
 
 while true; do
   local_date="$(date +%F)"
@@ -52,6 +58,11 @@ while true; do
     due_rank=1
   fi
 
+  if (( interval > 0 )); then
+    due_rank=$((current_minutes / (interval * 60) + 1))
+    due_slot="every-$interval-$due_rank"
+  fi
+
   completed_marker=""
   [[ -f "$marker_file" ]] && completed_marker="$(cat "$marker_file")"
   completed_date="${completed_marker%%|*}"
@@ -60,6 +71,23 @@ while true; do
   [[ "$completed_slot" == "morning" ]] && completed_rank=1
   [[ "$completed_slot" == "evening" ]] && completed_rank=2
 
+  if (( interval > 0 )); then
+    completed_rank=0
+    if [[ "$completed_slot" =~ ^every-$interval-([1-9][0-9]?)$ ]]; then
+      completed_rank="${BASH_REMATCH[1]}"
+    fi
+  fi
+  # 配置模式按绝对时刻去重。保留未挂载策略目录时的旧版计划兼容性。
+  if [[ -n "${BACKUP_POLICY_DIR:-}" ]]; then
+    plan="$(node "$SCRIPT_DIR/backup-plan.mjs")"
+    due_slot=""
+    if [[ -n "$plan" && "$plan" != "$completed_marker" ]]; then
+      local_date="${plan%%|*}"
+      due_slot="${plan#*|}"
+      completed_rank=0
+      due_rank=1
+    fi
+  fi
   if [[ -n "$due_slot" ]] && ! (
     [[ "$completed_date" == "$local_date" ]] &&
     (( completed_rank >= due_rank ))
@@ -70,6 +98,9 @@ while true; do
       marker_tmp="${marker_file}.$$"
       printf '%s|%s\n' "$local_date" "$due_slot" > "$marker_tmp"
       mv "$marker_tmp" "$marker_file"
+    else
+      printf 'Backup failed for slot %s, retrying on next poll\n' "$due_slot" >&2
+      [[ "${BACKUP_SCHEDULER_RUN_ONCE:-0}" != "1" ]] || exit 1
     fi
   fi
 

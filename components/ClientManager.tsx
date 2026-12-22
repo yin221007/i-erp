@@ -40,9 +40,9 @@ const CHINA_REGION_DATA: Record<string, string[]> = {
 
 interface ClientManagerProps {
   clients: Client[];
-  onAddClient: (client: Client) => void;
-  onUpdateClient?: (client: Client) => void;
-  onAddContact: (clientId: string, contact: Contact) => void;
+  onAddClient: (client: Client) => Promise<boolean>;
+  onUpdateClient: (client: Client) => Promise<boolean>;
+  onAddContact: (clientId: string, contact: Contact) => Promise<boolean>;
   onDeleteClient: (id: string) => void;
   currentUser: User;
 }
@@ -100,11 +100,14 @@ const ClientManager: React.FC<ClientManagerProps> = ({ clients, onAddClient, onU
       const file = e.target.files?.[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = (evt) => {
+      reader.onload = async (evt) => {
           const text = evt.target?.result as string;
           if (!text) return;
           try {
               const lines = text.split(/\r\n|\n/);
+              // 同一单位多行联系人先合并，再按单位序列化保存，避免覆盖尚未提交的数据。
+              const updates = new globalThis.Map<string, Client>();
+              const existing = new globalThis.Map(clients.map(c=>[c.companyName.trim(),c]));
               let importedCount = 0;
               for (let i = 1; i < lines.length; i++) {
                   const line = lines[i].trim();
@@ -113,42 +116,51 @@ const ClientManager: React.FC<ClientManagerProps> = ({ clients, onAddClient, onU
                   if (parts.length >= 1) {
                       const companyName = parts[0].replace(/^"|"$/g, '').trim();
                       if (!companyName) continue;
-                      let client = clients.find(c => c.companyName === companyName);
+                      let client = updates.get(companyName) || existing.get(companyName);
                       if (!client) {
                           client = { id: Math.random().toString(36).substr(2, 9), companyName, address: parts[1]?.replace(/^"|"$/g, '') || '', type: (parts[2] as any) || 'Other', contacts: [], createdAt: new Date().toISOString() };
-                          onAddClient(client);
+                          updates.set(companyName,client);
                       }
                       const contactName = parts[3]?.replace(/^"|"$/g, '').trim();
                       if (contactName && !client.contacts.some(c => c.name === contactName)) {
-                          onAddContact(client.id, { id: Math.random().toString(36).substr(2, 9), name: contactName, role: parts[4]?.replace(/^"|"$/g, '') || '', phone: parts[5]?.replace(/^"|"$/g, '') || '', email: parts[6]?.replace(/^"|"$/g, '') || '' });
+                          updates.set(companyName,{...client, contacts:[...client.contacts,{ id: Math.random().toString(36).substr(2, 9), name: contactName, role: parts[4]?.replace(/^"|"$/g, '') || '', phone: parts[5]?.replace(/^"|"$/g, '') || '', email: parts[6]?.replace(/^"|"$/g, '') || '' }]});
                       }
                       importedCount++;
                   }
               }
-              alert(`成功导入 ${importedCount} 条记录。`);
+              let saved=0;
+              for (const [name,client] of updates) {
+                if (!await (existing.has(name) ? onUpdateClient(client) : onAddClient(client)))
+                  return alert(`已保存 ${saved} 个单位，在“${name}”处失败。请核对后重试。`);
+                saved++;
+              }
+              alert(`已核对 ${importedCount} 行，保存 ${saved} 个单位。`);
           } catch (err) { alert("导入失败"); }
           if (e.target) e.target.value = '';
       };
       reader.readAsText(file);
   };
 
-  const handleAddClient = () => { 
-    if (!newClientName) return alert("请输入单位名称"); 
-    
+  const [saving,setSaving]=useState(false);
+  const handleAddClient = async () => {
+    if (saving) return;
+    if (clients.some(c=>c.companyName.trim()===newClientName.trim())) return alert('已有同名单位，请通过搜索核对后添加联系人。');
+    if (!newClientName.trim()) return alert("请输入单位名称");
+
     // 拼合完整地址
     const fullAddress = [addrProvince, addrCity, addrDistrict, addrDetail]
         .filter(part => !!part)
         .join(' ');
 
-    onAddClient({ 
-      id: Math.random().toString(36).substr(2, 9), 
-      companyName: newClientName, 
-      address: fullAddress, 
+    setSaving(true);
+    if (!await onAddClient({
+      id: Math.random().toString(36).substr(2, 9),
+      companyName: newClientName.trim(),
+      address: fullAddress,
       type: newClientType, 
       contacts: [], 
       createdAt: new Date().toISOString() 
-    }); 
-    
+    }).finally(()=>setSaving(false))) return;
     setShowAddModal(false); 
     setNewClientName(''); 
     setAddrProvince('');
@@ -158,10 +170,14 @@ const ClientManager: React.FC<ClientManagerProps> = ({ clients, onAddClient, onU
     setNewClientType('Restaurant');
   };
 
-  const handleSaveContact = () => { 
-    if (!addingContactTo || !newContactName) return; 
-    onAddContact(addingContactTo, { id: Math.random().toString(36).substr(2, 9), name: newContactName, role: newContactRole, phone: newContactPhone, email: newContactEmail }); 
-    setAddingContactTo(null); 
+  const handleSaveContact = async () => {
+    if(saving)return;
+    if (!addingContactTo || !newContactName) return;
+    if(newContactPhone && clients.find(c=>c.id===addingContactTo)?.contacts.some(c=>c.phone===newContactPhone)
+      && !confirm('此单位已有相同电话的联系人，仍要保存吗？')) return;
+    setSaving(true);
+    if (!await onAddContact(addingContactTo, { id: Math.random().toString(36).substr(2, 9), name: newContactName, role: newContactRole, phone: newContactPhone, email: newContactEmail }).finally(()=>setSaving(false))) return;
+    setAddingContactTo(null);
     setNewContactName(''); 
     setNewContactRole(''); 
     setNewContactPhone(''); 
@@ -198,7 +214,7 @@ const ClientManager: React.FC<ClientManagerProps> = ({ clients, onAddClient, onU
     <div className="max-w-7xl mx-auto">
       <div className="flex flex-col md:flex-row justify-between items-center mb-8 gap-4">
         <div><h2 className="text-3xl font-bold text-slate-900 dark:text-white">客户管理</h2><p className="text-slate-500 dark:text-slate-400 mt-1">管理项目合作单位及通讯录</p></div>
-        <div className="flex items-center space-x-3 w-full md:w-auto">
+        <div className="erp-tools flex items-center space-x-3 w-full md:w-auto">
           <div className="relative flex-1 md:w-64"><Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" /><input type="text" placeholder="搜索客户名称或联系人..." className="w-full pl-10 pr-4 py-2.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-primary-500 outline-none transition-all" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} /></div>
           <button onClick={handleExportCSV} className="p-2.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors" title="导出 CSV"><Download className="w-4 h-4" /></button>
           {canEdit && (
@@ -374,7 +390,7 @@ const ClientManager: React.FC<ClientManagerProps> = ({ clients, onAddClient, onU
                 </div>
                 <div className="flex justify-end gap-3 mt-8 pt-4 border-t dark:border-slate-700">
                     <button onClick={() => setShowAddModal(false)} className="px-6 py-2 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-lg font-medium transition-colors">取消</button>
-                    <button onClick={handleAddClient} className="px-8 py-2 bg-primary-600 text-white hover:bg-primary-700 rounded-lg font-bold shadow-lg shadow-primary-500/20 transition-all active:scale-95">确认保存单位</button>
+                    <button disabled={saving} onClick={handleAddClient} className="px-8 py-2 bg-primary-600 text-white hover:bg-primary-700 rounded-lg font-bold shadow-lg shadow-primary-500/20 transition-all active:scale-95">确认保存单位</button>
                 </div>
             </div>
         </div>
@@ -412,7 +428,7 @@ const ClientManager: React.FC<ClientManagerProps> = ({ clients, onAddClient, onU
                 </div>
                 <div className="flex justify-end gap-3 mt-8 pt-4 border-t dark:border-slate-700">
                     <button onClick={() => setAddingContactTo(null)} className="px-4 py-2 text-slate-600 dark:text-slate-400 hover:bg-slate-100 rounded-lg text-sm font-medium transition-colors">取消</button>
-                    <button onClick={handleSaveContact} className="px-6 py-2 bg-primary-600 text-white hover:bg-primary-700 rounded-lg font-bold shadow-lg shadow-primary-500/20 text-sm active:scale-95 transition-all">保存信息</button>
+                    <button disabled={saving} onClick={handleSaveContact} className="px-6 py-2 bg-primary-600 text-white hover:bg-primary-700 rounded-lg font-bold shadow-lg shadow-primary-500/20 text-sm active:scale-95 transition-all">保存信息</button>
                 </div>
             </div>
         </div>

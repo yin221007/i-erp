@@ -6,6 +6,11 @@ export function resolvePaymentProject(
   projects: Project[]
 ): Project | undefined;
 export function isInvoiceArchive(archive: ArchiveItem): boolean;
+export function getPaymentArchives(
+  payment: PaymentRecord,
+  projects: Project[],
+  archives: ArchiveItem[]
+): ArchiveItem[];
 export function getInvoiceArchives(
   payment: PaymentRecord,
   projects: Project[],

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   getInvoiceArchives,
+  getPaymentArchives,
   resolvePaymentProject
 } from '../../lib/payment-archives.js';
 
@@ -174,4 +175,42 @@ test('formal invoice archive wins over the same workflow attachment', () => {
     getInvoiceArchives(payment, [project], [archive]),
     [archive]
   );
+});
+
+test('payment archives include other categories and historic workflow files once', () => {
+  const project = {
+    ...oldTenthSchoolProject,
+    nodes: [{ attachments: [
+      { id: 'flow-audit', name: '审定单.pdf', url: '/api/uploads/audit.pdf', category: 'Audit' },
+      { id: 'flow-settlement', name: '结算单.xlsx', url: '/api/uploads/settlement.xlsx', category: 'Settlement' }
+    ] }]
+  };
+  const archives = [
+    { id: 'formal-audit', projectId: project.id, url: '/api/uploads/audit.pdf', category: 'Audit' },
+    { id: 'formal-contract', projectName: project.name, url: '/api/uploads/contract.docx', category: 'Contract' },
+    { id: 'wrong-project', projectId: 'different', projectName: project.name, category: 'Contract' },
+    { id: 'title-only', title: `${project.name}合同`, category: 'Contract' }
+  ];
+
+  assert.deepEqual(getPaymentArchives(oldTenthSchoolPayment, [project], archives).map(item => item.id), [
+    'formal-audit', 'formal-contract', 'flow-settlement'
+  ]);
+});
+
+test('payment archives do not use a same-name project when the explicit id is missing', () => {
+  const payment = { ...oldTenthSchoolPayment, projectId: 'unavailable-id' };
+  const archive = { id: 'another-contract', projectId: oldTenthSchoolProject.id, category: 'Contract' };
+  assert.equal(resolvePaymentProject(payment, [oldTenthSchoolProject]), undefined);
+  assert.deepEqual(getPaymentArchives(payment, [oldTenthSchoolProject], [archive]), []);
+});
+
+test('an existing workflow file keeps a formal archive with an empty link usable', () => {
+  const project = {
+    ...oldTenthSchoolProject,
+    nodes: [{ attachments: [{ id: 'contract', name: '合同.pdf', url: '/api/uploads/contract.pdf' }] }]
+  };
+  const archive = { id: 'contract', projectId: project.id, title: '正式合同', category: 'Contract' };
+  assert.deepEqual(getPaymentArchives(oldTenthSchoolPayment, [project], [archive]), [
+    { ...archive, url: '/api/uploads/contract.pdf' }
+  ]);
 });

@@ -1,7 +1,11 @@
+import { createRuntimeHealth } from './services/runtime-health.js';
+import { createPolicyStore } from './services/backup-policy.js';
 import express from 'express';
+import { MAX_PRODUCTION_RECORD_BYTES } from '../lib/production-records.js';
 import {
   authenticateSession,
-  enforceOrigin
+  enforceOrigin,
+  requireAuth
 } from './auth/middleware.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createAiRouter } from './routes/ai.js';
@@ -11,7 +15,7 @@ import { createHealthRouter } from './routes/health.js';
 import { createPushRouter } from './routes/push.js';
 import { createRecycleBinRouter } from './routes/recycle-bin.js';
 import { createResourceRouter } from './routes/resources.js';
-import { createUploadsRouter } from './routes/uploads.js';
+import { createUploadsRouter, verifyRestorableUploads } from './routes/uploads.js';
 import { createMailService } from './services/mail.js';
 import { createBackupCatalog } from './services/backup-catalog.js';
 import { createMaintenanceQueue } from './services/maintenance-jobs.js';
@@ -23,16 +27,29 @@ export function createApp({ pool, config, pushService = createPushService() }) {
   if (!config) throw new Error('config is required');
 
   const app = express();
+  const health = createRuntimeHealth();
+  app.use(health.observe);
   const notificationDispatcher = createNotificationDispatcher({
     pool,
+    health,
     pushService
   });
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy || 1);
-  app.use(express.json({ limit: '2mb' }));
+  const parseJson = express.json({ limit: '2mb' });
+  const parseProductionJson = express.json({ limit: MAX_PRODUCTION_RECORD_BYTES });
+  const isProductionWrite = req => /^(POST|PUT)$/.test(req.method) && /^\/production(?:\/|$)/i.test(req.path);
+  app.use((req, res, next) => {
+    if (isProductionWrite(req)) return next();
+    return parseJson(req, res, next);
+  });
   app.use(createHealthRouter({ pool }));
   app.use(authenticateSession({ pool }));
   app.use(enforceOrigin({ publicOrigins: config.publicOrigins }));
+  app.use((req, res, next) => {
+    if (!isProductionWrite(req)) return next();
+    return requireAuth(req, res, () => parseProductionJson(req, res, next));
+  });
   app.use('/auth', createAuthRouter({ pool }));
   if (config.ai) {
     app.use(createAiRouter({
@@ -60,12 +77,19 @@ export function createApp({ pool, config, pushService = createPushService() }) {
     : null;
   const maintenanceQueue = config.maintenance
     ? createMaintenanceQueue({
+        pool,
         queueRoot: config.maintenance.queueRoot,
         secret: config.maintenance.secret
       })
     : null;
-  app.use(createBackupRouter({ backupCatalog, maintenanceQueue, pool }));
-  app.use(createRecycleBinRouter({ pool }));
+  const policyStore = config.maintenance ? createPolicyStore(config.maintenance) : null;
+  app.use(createBackupRouter({ health, backupCatalog, maintenanceQueue, policyStore, pool }));
+  app.use(createRecycleBinRouter({
+    pool,
+    verifyUploads: config.uploads
+      ? (resource, record, links) => verifyRestorableUploads(config.uploads.directory, resource, record, links)
+      : undefined
+  }));
   app.use(createResourceRouter({
     pool,
     onRecordSaved: notificationDispatcher

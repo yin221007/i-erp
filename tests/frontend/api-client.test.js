@@ -153,7 +153,7 @@ test('engineering archives use protected previews and explicit download URLs', a
   assert.match(source, /method:\s*'DELETE'/);
 });
 
-test('PDF archives and invoices use the same authenticated mobile viewer', async () => {
+test('PDFs in engineering archives and payment details use the same authenticated mobile viewer', async () => {
   const [previewSource, archiveSource, paymentSource] = await Promise.all([
     readFile(pdfPreviewUrl, 'utf8'),
     readFile(engineeringArchivesUrl, 'utf8'),
@@ -175,8 +175,9 @@ test('PDF archives and invoices use the same authenticated mobile viewer', async
   assert.doesNotMatch(previewSource, /aria-label="下一页"/);
   assert.match(previewSource, /重新加载/);
   assert.match(archiveSource, /<PdfPreview src=\{previewItem\.url\}/);
-  assert.match(paymentSource, /<PdfPreview src=\{invoicePreviewItem\.url\}/);
-  assert.doesNotMatch(paymentSource, /iframe src=\{invoicePreviewItem\.url\}/);
+  assert.match(paymentSource, /const url = getArchiveUrl\(previewItem\.url\)/);
+  assert.match(paymentSource, /fileType === 'PDF' \? <PdfPreview src=\{url\}/);
+  assert.doesNotMatch(paymentSource, /<iframe\b/);
 });
 
 test('process media stays out of engineering archives and dashboard archive activity', async () => {
@@ -221,15 +222,15 @@ test('invoice preview is available only for invoiced payments or matched archive
   assert.doesNotMatch(source, /if \(\(payment\.invoicedAmount \|\| 0\) <= 0\) return/);
 });
 
-test('workflow attachments wait for archive persistence and archive polling stays fresh', async () => {
+test('workflow attachments save through one endpoint and archive polling stays fresh', async () => {
   const [appSource, taskDetailSource, pollingSource] = await Promise.all([
     readFile(appUrl, 'utf8'),
     readFile(taskDetailModalUrl, 'utf8'),
     readFile(pollingUrl, 'utf8')
   ]);
 
-  assert.match(taskDetailSource, /const archiveSaved = await onAddArchive\(newArchive\)/);
-  assert.match(taskDetailSource, /const projectSaved = await onUpdate\(/);
+  assert.match(taskDetailSource, /await onAddAttachment\(projectId, node.id, newAttachment\)/);
+  assert.match(appSource, /syncToBackend\('archives\/workflow', 'POST'/);
   assert.match(taskDetailSource, /onDeleteArchive\(fileId,\s*\{/);
   assert.match(pollingSource, /projects:\s*\['projects', 'archives'\]/);
   assert.match(appSource, /setSelectedProject\(current =>/);
@@ -336,14 +337,10 @@ test('approval history is persisted before closing and completed deletion approv
     readFile(approvalManagerUrl, 'utf8')
   ]);
 
-  assert.match(appSource, /actionExecutionStatus:\s*'Completed'/);
-  assert.match(appSource, /!a\.actionExecutionStatus/);
-  assert.match(appSource, /currentUser\.isDefaultAdmin/);
-  assert.match(appSource, /\['archive',\s*'archives'\]\.includes\(relatedResource\)/);
-  assert.doesNotMatch(
-    appSource,
-    /approvedDeletionRequests[\s\S]{0,2600}onDeleteApproval\(req\.id\)/
-  );
+  const routes = await readFile(new URL('../../server/routes/resources.js', import.meta.url), 'utf8');
+  assert.match(routes, /await recycleInTransaction/);
+  assert.match(routes, /record.actionExecutionStatus = 'Completed'/);
+  assert.doesNotMatch(appSource, /approvedDeletionRequests/);
   assert.match(appSource, /versions:\s*\[\{\s*version:\s*1/);
   assert.match(approvalSource, /await onAddApproval/);
   assert.match(approvalSource, /await onUpdateApproval/);

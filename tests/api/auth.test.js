@@ -5,6 +5,9 @@ import { createApp } from '../../server/app.js';
 import { hashPassword } from '../../server/auth/passwords.js';
 
 class FakeAuthPool {
+  async getConnection() {
+    return {query:this.query.bind(this),async beginTransaction(){},async commit(){},async rollback(){},release(){}};
+  }
   constructor(users) {
     this.users = new Map(users.map(user => [user.id, structuredClone(user)]));
     this.sessions = new Map();
@@ -96,6 +99,17 @@ class FakeAuthPool {
       return [{ affectedRows: session ? 1 : 0 }, []];
     }
 
+    if (normalized.includes('JSON_MERGE_PATCH')) {
+      const [patch, id] = parameters;
+      const stored = this.users.get(id);
+      const updates = JSON.parse(patch);
+      if (stored) for (const [key, value] of Object.entries(updates)) stored[key] = { ...stored[key], ...value };
+      return [{ affectedRows: stored ? 1 : 0 }, []];
+    }
+    if (normalized.replace(/ FOR UPDATE$/, '') === 'SELECT json_data FROM users WHERE id = ? LIMIT 1') {
+      const user = this.users.get(parameters[0]);
+      return [user ? [{ json_data: JSON.stringify(user) }] : [], []];
+    }
     if (normalized.startsWith('UPDATE users SET json_data = JSON_SET')) {
       const [lastActive, userId] = parameters;
       if (!this.users.has(userId)) return [{ affectedRows: 0 }, []];
@@ -361,6 +375,9 @@ test('a user can update only their own profile preferences and read state', asyn
     response.body.user.lastReadMap.general,
     '2026-06-13T12:00:00.000Z'
   );
+  const stale = await request(app).patch('/auth/me').set('Cookie', cookie).set('Origin','https://erp.example.test')
+    .send({lastReadMap:{general:'2026-06-13T11:55:00Z',other:'2026-06-13T12:05:00Z'}}).expect(200);
+  assert.deepEqual(stale.body.user.lastReadMap,{general:'2026-06-13T12:00:00.000Z',other:'2026-06-13T12:05:00.000Z'});
 
   const stored = pool.users.get('u-2');
   assert.equal(stored.role, 'User');
@@ -388,4 +405,18 @@ test('a normal user heartbeat updates only their own last-active timestamp', asy
   assert.equal(pool.users.get('u-2').lastActive, response.body.user.lastActive);
   assert.equal(pool.users.get('u-1').lastActive, undefined);
   assert.equal(pool.heartbeatUpdates, 1);
+});
+
+test('saving only the theme preserves the current role, password, and notification settings', async () => {
+  const { app, pool } = await createAuthTestApp();
+  const login = await request(app).post('/auth/login').send({ username: 'member', password: 'member-password' }).expect(200);
+  const member = pool.users.get('u-2');
+  const password = member.password;
+  member.permission = 'Read';
+  await request(app).patch('/auth/me').set('Cookie', sessionCookie(login)).set('Origin', 'https://erp.example.test')
+    .send({ preferences: { themeColor: 'green' } }).expect(200);
+  assert.equal(member.preferences.themeColor, 'green');
+  assert.equal(member.preferences.webhooks.pushPlusToken, 'existing-secret');
+  assert.equal(member.permission, 'Read');
+  assert.equal(member.password, password);
 });

@@ -2,6 +2,7 @@
 
 DEPLOY_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$DEPLOY_LIB_DIR/db-client-args.sh"
+source "$DEPLOY_LIB_DIR/backup-manifest.sh"
 
 log() {
   printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
@@ -59,7 +60,7 @@ db_dump() {
 verify_snapshot() {
   local snapshot_dir="$1"
   local required_file
-  [[ -d "$snapshot_dir" ]] || die "Snapshot directory not found: $snapshot_dir"
+  [[ -d "$snapshot_dir" && ! -L "$snapshot_dir" ]] || die "Snapshot directory not found: $snapshot_dir"
   for required_file in \
     complete \
     metadata.json \
@@ -71,7 +72,8 @@ verify_snapshot() {
       die "Snapshot is incomplete: missing $required_file"
   done
   (
-    cd "$snapshot_dir"
+    cd "$snapshot_dir" || exit 65
+    validate_snapshot_manifest || { printf 'Snapshot manifest incomplete or unsafe\n' >&2; exit 65; }
     sha256sum --check manifest.sha256
   )
 }
@@ -145,6 +147,18 @@ wait_for_health() {
     sleep 2
   done
   die "Health check did not become ready: $url"
+}
+
+# 旧快照可能早于持久会话表，恢复其中的账号无需重建口令。
+revoke_restored_sessions() {
+  local database="$1" exists
+  exists="$(db_client --batch --skip-column-names "$database" \
+    --execute="SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'auth_sessions'")" || return 1
+  case "$exists" in
+    0) return 0 ;;
+    1) db_client "$database" --execute="UPDATE auth_sessions SET revoked_at = CURRENT_TIMESTAMP WHERE revoked_at IS NULL" ;;
+    *) return 1 ;;
+  esac
 }
 
 database_count() {

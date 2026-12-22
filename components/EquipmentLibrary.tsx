@@ -332,7 +332,7 @@ const EquipmentLibrary: React.FC<EquipmentLibraryProps> = ({ equipmentList, onAd
            <h2 className="text-3xl font-bold text-slate-900 dark:text-white">设备参数</h2>
            <p className="text-slate-500 dark:text-slate-400 mt-1">存档标准设备参数、尺寸及接驳要求</p>
         </div>
-        <div className="flex items-center space-x-3 w-full md:w-auto">
+        <div className="erp-tools flex items-center space-x-3 w-full md:w-auto">
           <div className="relative flex-1 md:w-64">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
             <input 
