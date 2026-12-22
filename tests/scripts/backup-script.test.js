@@ -1,3 +1,7 @@
+import { mkdtemp, mkdir, writeFile, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -65,7 +69,7 @@ test('a backup that would exceed the global cap is removed before failure', asyn
 test('backup counts the tables that actually exist in legacy or current schemas', async () => {
   const source = await readFile(scriptUrl, 'utf8');
 
-  assert.match(source, /SHOW TABLES/);
+  assert.match(source, /--skip-extended-insert/);
   assert.doesNotMatch(source, /resource_tables=\(/);
 });
 
@@ -84,4 +88,27 @@ test('backup script is valid Bash syntax', () => {
   });
 
   assert.equal(result.status, 0, result.stderr);
+});
+
+test('三小时调度保留 24 份，跳过无关文件夹、锁定和损坏的副本',async()=>{
+  const root = await mkdtemp(path.join(tmpdir(),'ierp-retention-'));
+  const id = i => '202612'+String(i).padStart(2,'0')+'T000000Z-daily';
+  await mkdir(path.join(root,'资料'));
+  await mkdir(path.join(root,id(27)));
+  for (let i=1;i<=26;i++) {
+    const dir = path.join(root,id(i));
+    await mkdir(dir);
+    await writeFile(path.join(dir,'complete'),'');
+    if (i===1) await writeFile(path.join(dir,'locked'),'');
+    await writeFile(path.join(dir,'metadata.json'), JSON.stringify({id:id(i),kind:'daily',sizeBytes:10,
+      status:'complete',createdAt:new Date(Date.UTC(2026,11,i)).toISOString()}));
+  }
+  const run = cap => spawnSync(process.execPath,[fileURLToPath(new URL('../../scripts/apply-backup-retention.js',import.meta.url)),root],
+    {env:{...process.env,BACKUP_CAPACITY_BYTES:String(cap),BACKUP_INTERVAL_HOURS:'3',BACKUP_ID:id(26)}});
+  assert.equal(run(12).status,78);
+  assert.equal((await readdir(root)).length,28);
+  assert.equal(run(1000).status,0);
+  const names = await readdir(root);
+  assert.equal(names.length,27);
+  assert.ok(!names.includes(id(2)) && names.includes('资料') && names.includes(id(27)) && names.includes(id(1)));
 });

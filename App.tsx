@@ -1,3 +1,7 @@
+import type {ChatSummary} from './lib/useChatHistory';
+import MobileNav from './components/MobileNav';
+import type { DraftMap } from './components/TeamChat';
+import { pendingApprovalIds } from './lib/approval-flow.js';
 import { 
   INITIAL_PROJECTS, 
   INITIAL_CLIENTS, 
@@ -78,6 +82,7 @@ const RecycleBin = lazy(() => import('./components/RecycleBin'));
 const HomeDashboard = lazy(() => import('./components/HomeDashboard'));
 
 type NavigationContext = {
+  approvalId?: string;
   projectId?: string;
   productionProjectId?: string;
   paymentId?: string;
@@ -99,6 +104,7 @@ function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => localStorage.getItem('ierp_sidebar_collapsed') === '1');
   const [selectedProject, setSelectedProject] = useState<Project | null>(null);
   const [targetProductionProjectId, setTargetProductionProjectId] = useState<string | null>(null);
+  const [targetApprovalId, setTargetApprovalId] = useState<string>();
   const [targetPaymentFocus, setTargetPaymentFocus] = useState<{ paymentId?: string; projectId?: string } | null>(null);
   const [homeReturnDrilldown, setHomeReturnDrilldown] = useState<NavigationContext['returnToHomeDrilldown'] | null>(null);
   const [isLoaded, setIsLoaded] = useState<boolean>(false); 
@@ -128,6 +134,17 @@ function App() {
   const [workLogs, setWorkLogs] = useState<WorkLogEntry[]>([]);
   const [recycleBin, setRecycleBin] = useState<RecycleBinItem[]>([]);
   
+  const [mailDraft, setMailDraft] = useState({to:'',subject:'',body:''});
+  const [sendingMail, setSendingMail] = useState(false);
+  const [drafts, setDrafts] = useState<DraftMap>({});
+  const [chatSummary,setChatSummary]=useState<ChatSummary|null>(null);
+  // 旧版 API 返回数组。新版全局只读取频道摘要，正文进入会话后按需拉取。
+  const acceptChat = (data:ChatSummary|ChatMessage[])=>{
+    if(Array.isArray(data)){setChatSummary(null);setMessages(data);return;}
+    if(!Array.isArray(data?.channels))return;
+    setChatSummary(data);
+    setMessages([]);
+  };
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [channels, setChannels] = useState<ChatChannel[]>([]);
   const [announcements, setAnnouncements] = useState<ChatAnnouncement[]>([]);
@@ -154,11 +171,12 @@ function App() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const lastNotificationRef = useRef<{ id: string, time: number }>({ id: '', time: 0 });
   const lastNotifiedMessageIdRef = useRef<string>('');
-  const deletionApprovalExecutionRef = useRef<Set<string>>(new Set());
 
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [currentUser, setCurrentUser] = useState<User>(INITIAL_USERS[0]);
   
+  const activeSession = useRef(false);
+  const writeGeneration = useRef(0);
   const stateRef = useRef({
     currentUser,
     activeView,
@@ -225,15 +243,44 @@ function App() {
   }, [displayLogoUrl, appSettings.appName]);
 
   useEffect(() => {
+      if (isAuthenticated && connectionStatus === 'offline') {
+          const retry = setTimeout(() => void fetchData(stateRef.current.currentUser.id), 10000);
+          return () => clearTimeout(retry);
+      }
       if (!isAuthenticated || connectionStatus !== 'connected') return;
       const interval = setInterval(() => {
           pollUpdates();
       }, POLL_TICK_MILLISECONDS);
-      return () => clearInterval(interval);
+      const refresh = () => {
+        if (!document.hidden) {
+          lastViewPollRef.current = lastGlobalPollRef.current = 0;
+          void pollUpdates();
+        }
+      };
+      document.addEventListener('visibilitychange',refresh);
+      window.addEventListener('online',refresh);
+      return () => {
+        clearInterval(interval);
+        document.removeEventListener('visibilitychange',refresh);
+        window.removeEventListener('online',refresh);
+      };
   }, [isAuthenticated, connectionStatus]);
 
   useEffect(() => {
     const clearSession = () => {
+      // 重新创建整个工作区，注销前发出的异步响应也无法进入下一个账号。
+      if (activeSession.current) {
+        activeSession.current = false;
+        window.location.reload();
+      }
+      setActiveChannelId('');
+      lastSentRead.current.clear();
+      setChatLastReadMap({});
+      setMessages([]);
+      setChatSummary(null);
+      setChannels([]);
+      setDrafts({});
+      setMailDraft({to:'',subject:'',body:''});
       setIsAuthenticated(false);
       setCurrentUser(INITIAL_USERS[0]);
       setConnectionStatus('offline');
@@ -243,28 +290,11 @@ function App() {
     const restoreSession = async () => {
       try {
         const { user } = await apiJson<{ user: User }>(`${API_URL}/auth/me`);
+        activeSession.current = true;
         setCurrentUser(user);
         setIsAuthenticated(true);
-        if (user.preferences) {
-          setUserPrefs({
-            ...INITIAL_USER_PREFS,
-            ...user.preferences
-          });
-        } else {
-          const cachedPreferences = localStorage.getItem(`ierp_prefs_${user.id}`);
-          if (!cachedPreferences) {
-            await fetchData(user.id);
-            return;
-          }
-          try {
-            setUserPrefs({
-              ...INITIAL_USER_PREFS,
-              ...JSON.parse(cachedPreferences)
-            });
-          } catch {
-            setUserPrefs(INITIAL_USER_PREFS);
-          }
-        }
+        localStorage.removeItem(`ierp_prefs_${user.id}`);
+        setUserPrefs({ ...INITIAL_USER_PREFS, ...(user.preferences || {}) });
         await fetchData(user.id);
       } catch {
         clearSession();
@@ -280,106 +310,6 @@ function App() {
           setSessionAnnouncementsRead(true);
       }
   }, [activeView, announcements.length, isAuthenticated]);
-
-  useEffect(() => {
-      // 删除审批只能由超级管理员执行；申请人查看记录不能触发业务删除。
-      if (!currentUser.isDefaultAdmin) return;
-      const approvedDeletionRequests = approvals.filter(a =>
-        a.type === 'Deletion' &&
-        a.status === 'Approved' &&
-        a.relatedId &&
-        !a.actionExecutionStatus
-      );
-      approvedDeletionRequests.forEach(req => {
-        if (deletionApprovalExecutionRef.current.has(req.id)) return;
-        deletionApprovalExecutionRef.current.add(req.id);
-        void (async () => {
-          try {
-              const relatedResource = String(req.relatedType || '').toLowerCase();
-              if (['project', 'projects'].includes(relatedResource)) {
-                  setProjects(prev => prev.filter(p => p.id !== req.relatedId));
-                  await syncToBackend('projects', 'DELETE', {}, req.relatedId);
-              } else if (['archive', 'archives'].includes(relatedResource)) {
-                  await executeArchiveDeletion(req.relatedId!, undefined, true);
-              } else if (['client', 'clients'].includes(relatedResource)) {
-                  setClients(prev => prev.filter(c => c.id !== req.relatedId));
-                  await syncToBackend('clients', 'DELETE', {}, req.relatedId);
-              } else if (['equipment'].includes(relatedResource)) {
-                  setEquipment(prev => prev.filter(e => e.id !== req.relatedId));
-                  await syncToBackend('equipment', 'DELETE', {}, req.relatedId);
-              } else if (['payment', 'payments'].includes(relatedResource)) {
-                  setPaymentRecords(prev => prev.filter(p => p.id !== req.relatedId));
-                  await syncToBackend('payments', 'DELETE', {}, req.relatedId);
-              } else if (['worklog', 'worklogs'].includes(relatedResource)) {
-                  setWorkLogs(prev => prev.filter(l => l.id !== req.relatedId));
-                  await syncToBackend('worklogs', 'DELETE', {}, req.relatedId);
-              } else if (['doc', 'docs'].includes(relatedResource)) {
-                  setDocs(prev => prev.filter(d => d.id !== req.relatedId));
-                  await syncToBackend('docs', 'DELETE', {}, req.relatedId);
-              } else if (['schedule'].includes(relatedResource)) {
-                  setSchedule(prev => prev.filter(item => item.id !== req.relatedId));
-                  await syncToBackend('schedule', 'DELETE', {}, req.relatedId);
-              } else if (['production'].includes(relatedResource)) {
-                  setProductionData(prev => prev.filter(item => item.id !== req.relatedId));
-                  await syncToBackend('production', 'DELETE', {}, req.relatedId);
-              } else {
-                  throw new Error(`Unsupported deletion resource: ${req.relatedType}`);
-              }
-              const executedAt = new Date().toISOString();
-              const completedApproval: Approval = {
-                ...req,
-                actionExecutionStatus: 'Completed',
-                actionExecutedAt: executedAt,
-                actionExecutionError: undefined,
-                updatedAt: executedAt
-              };
-              const response = await syncToBackend(
-                'approvals',
-                'PUT',
-                completedApproval,
-                completedApproval.id
-              );
-              const savedApproval = await response.json() as Approval;
-              setApprovals(previous => previous.map(item =>
-                item.id === savedApproval.id ? savedApproval : item
-              ));
-              notify(`批准删除成功：${req.title}`, 'success');
-              void fetchData();
-          } catch (error) {
-              console.error("Auto delete error", error);
-              const failedAt = new Date().toISOString();
-              const failedApproval: Approval = {
-                ...req,
-                actionExecutionStatus: 'Failed',
-                actionExecutionError: '关联业务删除执行失败，请管理员检查后重试',
-                updatedAt: failedAt
-              };
-              try {
-                const response = await syncToBackend(
-                  'approvals',
-                  'PUT',
-                  failedApproval,
-                  failedApproval.id
-                );
-                const savedApproval = await response.json() as Approval;
-                setApprovals(previous => previous.map(item =>
-                  item.id === savedApproval.id ? savedApproval : item
-                ));
-              } catch {
-                void fetchData();
-              }
-              notify(
-                `审批已保留，但关联删除执行失败：${req.title}`,
-                'error',
-                undefined,
-                'System'
-              );
-          } finally {
-              deletionApprovalExecutionRef.current.delete(req.id);
-          }
-        })();
-      });
-  }, [approvals, currentUser.isDefaultAdmin]);
 
   // ==================================================================================
   // 4. HELPER FUNCTIONS
@@ -449,6 +379,7 @@ function App() {
           const url = id ? `${API_URL}/${resource}/${id}` : `${API_URL}/${resource}`;
           const res = await apiFetch(url, {
               method,
+              ...(resource === 'messages' && typeof AbortSignal.timeout === 'function' ? {signal:AbortSignal.timeout(30000)} : {}),
               ...(method === 'DELETE' && Object.keys(data || {}).length === 0
                 ? {}
                 : { json: data })
@@ -465,6 +396,7 @@ function App() {
               syncError.status = res.status;
               throw syncError;
           }
+          writeGeneration.current += 1;
           return res;
       } catch (error) {
           console.error(`[Sync Engine] Fatal for ${resource}:`, error);
@@ -488,19 +420,21 @@ function App() {
   };
 
   const handleProtectedDelete = async (item: any, resourceType: string, itemName: string, deleteCallback: (id: string) => void) => {
-      const isOwner = item.creatorId === currentUser.id || item.userId === currentUser.id || item.manager === currentUser.nickname || item.managerName === currentUser.nickname || item.uploader === currentUser.nickname;
+      const ownerId = item.creatorId || (resourceType === 'projects' && item.managerId) ||
+          (resourceType === 'archives' && item.uploaderId) || (['worklogs', 'schedule'].includes(resourceType) && item.userId);
+      const isOwner = ownerId === currentUser.id;
       const isSuperAdmin = currentUser.isDefaultAdmin;
       
-      const createdAt = new Date(item.createdAt || item.uploadDate || new Date().toISOString());
+      const createdAt = new Date(item.createdAt || item.uploadDate || '');
       const now = new Date();
       const hoursDiff = (now.getTime() - createdAt.getTime()) / (1000 * 60 * 60);
 
-      if (isSuperAdmin || (isOwner && hoursDiff < 24)) {
-          if (window.confirm(`确定要删除 ${itemName} 吗？数据将被移动至回收站，30天后自动清除。`)) {
+      if (isSuperAdmin || (isOwner && hoursDiff >= 0 && hoursDiff < 24)) {
+          if (window.confirm(`确定要删除 ${itemName} 吗？数据将被移动至回收站。`)) {
               deleteCallback(item.id);
           }
       } else {
-          if (window.confirm(`该数据已超过 24 小时保护期。为了保障工程数据安全性，删除该项需要向超级管理员提出申请。是否立即发起删除申请？`)) {
+          if (window.confirm(`此记录需要超级管理员审批后才能删除。是否发起删除申请？`)) {
               const superAdmin = users.find(u => u.isDefaultAdmin);
               const nowISO = new Date().toISOString();
               const approvalContent = `申请删除类型为 ${resourceType} 的项目：${itemName} (ID: ${item.id})。申请人：${currentUser.nickname}。`;
@@ -563,7 +497,7 @@ function App() {
             apiFetch(`${API_URL}/payments`, { signal: controller.signal }),
             apiFetch(`${API_URL}/approvals`, { signal: controller.signal }),
             apiFetch(`${API_URL}/worklogs`, { signal: controller.signal }),
-            apiFetch(`${API_URL}/messages`, { signal: controller.signal }),
+            apiFetch(`${API_URL}/messages?sync=summary`, { signal: controller.signal }),
             apiFetch(`${API_URL}/channels`, { signal: controller.signal }),
             apiFetch(`${API_URL}/announcements`, { signal: controller.signal }),
             apiFetch(`${API_URL}/ai_messages`, { signal: controller.signal }),
@@ -599,18 +533,8 @@ function App() {
               user.id === authenticatedUserId
             );
             if (self) {
-                setCurrentUser(self);
+                setCurrentUser(previous => ({ ...self, preferences: previous.preferences }));
                 if (self.lastReadMap) setChatLastReadMap(self.lastReadMap);
-                if (self.preferences) {
-                    setUserPrefs({
-                      ...INITIAL_USER_PREFS,
-                      ...self.preferences
-                    });
-                    localStorage.setItem(
-                      `ierp_prefs_${self.id}`,
-                      JSON.stringify(self.preferences)
-                    );
-                }
             }
         }
         
@@ -650,7 +574,7 @@ function App() {
         if (loadedWorkLogs) setWorkLogs(loadedWorkLogs);
         
         const loadedMessages = await getJson(responses[12]);
-        if (loadedMessages) setMessages(loadedMessages);
+        if (loadedMessages) acceptChat(loadedMessages);
 
         const loadedChannels = await getJson(responses[13]);
         if (loadedChannels) setChannels(loadedChannels);
@@ -664,7 +588,7 @@ function App() {
         const loadedRecycleBin = await getJson(responses[16]);
         if (Array.isArray(loadedRecycleBin)) setRecycleBin(loadedRecycleBin);
 
-        setConnectionStatus('connected');
+        setConnectionStatus(responses.every(response => response.status === 'fulfilled' && response.value.ok) ? 'connected' : 'offline');
     } catch (error) {
         console.warn("Backend poll skipped, using cache.");
         setConnectionStatus('offline');
@@ -700,6 +624,11 @@ function App() {
               lastViewPollAt: lastViewPollRef.current,
               lastGlobalPollAt: lastGlobalPollRef.current
           });
+          if (lastGlobalPollRef.current !== pollPlan.nextGlobalPollAt) {
+            for (const name of ['channels','messages','approvals']) {
+              if (!pollPlan.resources.includes(name)) pollPlan.resources.push(name);
+            }
+          }
           lastViewPollRef.current = pollPlan.nextViewPollAt;
           lastGlobalPollRef.current = pollPlan.nextGlobalPollAt;
 
@@ -714,21 +643,27 @@ function App() {
 
           if (pollPlan.resources.length === 0) return;
           pollInFlightRef.current = true;
+          const generationAtStart = writeGeneration.current;
           const controller = new AbortController();
           const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
           try {
-              const responses = await Promise.all(
+              const responses = await Promise.allSettled(
                   pollPlan.resources.map(async resource => ({
                       resource,
-                      response: await apiFetch(`${API_URL}/${resource}`, {
+                      response: await apiFetch(`${API_URL}/${resource}${resource==='messages'?'?sync=summary':''}`, {
                           signal: controller.signal
                       })
                   }))
               );
 
-              for (const { resource, response } of responses) {
+              for (const result of responses) {
+                  if (result.status !== 'fulfilled') continue;
+                  const { resource, response } = result.value;
                   if (!response.ok) continue;
                   const data = await safeJson(response);
+                  // 写入完成后丢弃先前发出的读取，避免旧版本覆盖刚保存的页面状态。
+                  if (!activeSession.current || generationAtStart !== writeGeneration.current) break;
+                  if(resource==='messages'){acceptChat(data);continue;}
                   if (!Array.isArray(data)) continue;
 
                   switch (resource) {
@@ -736,8 +671,15 @@ function App() {
                           if (data.length === 0) break;
                           setUsers(data);
                           const self = data.find((user: User) => user.id === currentU.id);
+                          if (self?.lastReadMap) setChatLastReadMap(prev=>{
+                            const next = {...prev};
+                            for (const [id,date] of Object.entries(self.lastReadMap)) {
+                              if(typeof date==='string' && date>(prev[id]||'')) next[id]=date;
+                            }
+                            return next;
+                          });
                           if (self && JSON.stringify(self) !== JSON.stringify(currentU)) {
-                              setCurrentUser(self);
+                              setCurrentUser(previous => ({ ...self, preferences: previous.preferences }));
                           }
                           break;
                       }
@@ -769,7 +711,7 @@ function App() {
                       case 'payments': setPaymentRecords(data); break;
                       case 'approvals': setApprovals(data); break;
                       case 'worklogs': setWorkLogs(data); break;
-                      case 'messages': setMessages(data); break;
+
                       case 'channels': setChannels(data); break;
                       case 'announcements': setAnnouncements(data); break;
                       case 'ai_messages': setAiMessages(data); break;
@@ -792,14 +734,15 @@ function App() {
   // ==================================================================================
 
   const handleUpdateProject = async (updatedProject: Project) => {
-      setProjects(prev => prev.map(p => p.id === updatedProject.id ? updatedProject : p));
-      if (selectedProject?.id === updatedProject.id) setSelectedProject(updatedProject);
       try { 
-          await syncToBackend('projects', 'PUT', updatedProject, updatedProject.id); 
+          const response = await syncToBackend('projects', 'PUT', updatedProject, updatedProject.id);
+          const saved = await response.json() as Project;
+          setProjects(previous => previous.map(project => project.id === saved.id ? saved : project));
+          setSelectedProject(current => current?.id === saved.id ? saved : current);
           notify('项目更新成功', 'success'); 
           return true;
       } catch (e) {
-          rollbackAfterSyncFailure('项目更新失败，已恢复服务器最新数据');
+          rollbackAfterSyncFailure('项目保存失败或已被他人更新，请核对最新资料');
           return false;
       }
   };
@@ -881,23 +824,28 @@ function App() {
   };
 
   const handleDeleteUser = async (userId: string) => {
+      const name = users.find(u=>u.id===userId)?.nickname;
+      const owned = projects.filter(p=>Object.prototype.hasOwnProperty.call(p,'managerId')?p.managerId===userId:!!name && p.manager===name).length;
+      const reviewing = approvals.filter(a=>a.status==='Pending' && (a.applicantId===userId || a.approverIds?.includes(userId))).length;
+      const groups = channels.filter(c=>c.type==='Group' && c.creatorId===userId).length;
+      if (owned || reviewing || groups) return alert(`注销前请先交接 ${owned} 个工程、${reviewing} 项在审申请和 ${groups} 个群组。`);
       if (currentUser.id === userId) return alert("不能注销当前账户");
       try { 
           await syncToBackend('users', 'DELETE', {}, userId); 
           setUsers(prev => prev.filter(u => u.id !== userId));
           notify('用户已注销', 'success'); 
           fetchData(); 
-      } catch (e) { rollbackAfterSyncFailure('注销失败，已恢复服务器最新数据'); }
+      } catch (e) { rollbackAfterSyncFailure(e instanceof Error && (e as {status?:number}).status === 409 ? e.message : '注销失败，已恢复服务器最新数据'); }
   };
 
   const handleAddClient = (client: Client) => {
       setClients(p => [...p, client]);
-      void syncToBackendOrRollback('clients', 'POST', client, undefined, '客户创建失败，已恢复服务器最新数据');
+      return syncToBackendOrRollback('clients', 'POST', client, undefined, '客户创建失败，已恢复服务器最新数据');
   };
   
   const handleUpdateClient = (client: Client) => {
       setClients(p => p.map(c => c.id === client.id ? client : c));
-      void syncToBackendOrRollback('clients', 'PUT', client, client.id, '客户更新失败，已恢复服务器最新数据');
+      return syncToBackendOrRollback('clients', 'PUT', client, client.id, '客户更新失败，已恢复服务器最新数据');
   };
   
   const handleDeleteClient = (id: string) => {
@@ -911,8 +859,8 @@ function App() {
 
   const handleAddContact = (clientId: string, contact: Contact) => {
       const client = clients.find(c => c.id === clientId);
-      if (!client) return;
-      handleUpdateClient({ ...client, contacts: [...client.contacts, contact] });
+      if (!client) return Promise.resolve(false);
+      return handleUpdateClient({ ...client, contacts: [...client.contacts, contact] });
   };
 
   const handleAddEquipment = (eq: Equipment) => {
@@ -981,7 +929,7 @@ function App() {
       try {
           const response = await apiFetch(`${API_URL}/archives/${encodeURIComponent(id)}/name`, {
               method: 'PATCH',
-              json: { title }
+              json: { title, revision: archives.find(archive => archive.id === id)?.revision ?? 0 }
           });
           if (!response.ok) {
               const error = await response.json().catch(() => ({}));
@@ -1002,6 +950,15 @@ function App() {
       }
   };
 
+  const handleAddWorkflowAttachment = async (projectId: string, nodeId: string, attachment: Attachment) => {
+      const response = await syncToBackend('archives/workflow', 'POST', { projectId, nodeId, attachment });
+      const { project, archive } = await response.json() as { project: Project; archive: ArchiveItem };
+      setProjects(previous => previous.map(item => item.id === project.id ? project : item));
+      setSelectedProject(current => current?.id === project.id ? project : current);
+      setArchives(previous => previous.some(item => item.id === archive.id)
+          ? previous.map(item => item.id === archive.id ? archive : item) : [...previous, archive]);
+  };
+
   async function executeArchiveDeletion(
       requestedId: string,
       context?: {
@@ -1020,15 +977,14 @@ function App() {
           (!context?.projectId || item.projectId === context.projectId)
         )
       );
-      const containingProject = projects.find(project =>
-        project.id === context?.projectId ||
-        project.nodes.some(node =>
+      const containingProject = context?.projectId
+        ? projects.find(project => project.id === context.projectId)
+        : projects.find(project => project.nodes.some(node =>
           node.attachments.some(attachment =>
             attachment.id === requestedId ||
             Boolean(contextualAttachment?.url && attachment.url === contextualAttachment.url)
           )
-        )
-      );
+        ));
       const fallbackAttachment = contextualAttachment || containingProject?.nodes
         .flatMap(node => node.attachments)
         .find(attachment => attachment.id === requestedId);
@@ -1046,17 +1002,13 @@ function App() {
       const targetProjectId = context?.projectId || arc?.projectId ||
         containingProject?.id;
       const changedProjects = projects.map(project => {
+        if (archiveId || project.id !== targetProjectId) return project;
         let changed = false;
         const nodes = project.nodes.map(node => {
           let nodeChanged = false;
           const attachments = node.attachments.filter(attachment => {
             const matches = attachment.id === requestedId ||
-              Boolean(archiveId && attachment.id === archiveId) ||
-              Boolean(
-                targetUrl &&
-                project.id === targetProjectId &&
-                attachment.url === targetUrl
-              );
+              Boolean(targetUrl && attachment.url === targetUrl);
             if (matches) {
               changed = true;
               nodeChanged = true;
@@ -1076,19 +1028,17 @@ function App() {
       } else if (allowMissing) {
           await syncToBackend('archives', 'DELETE', {}, requestedId);
       }
-      await Promise.all(projectsToSave.map(project =>
-        syncToBackend('projects', 'PUT', project, project.id)
-      ));
-
       if (archiveId) {
-          setArchives(previous => previous.filter(item => item.id !== archiveId));
+        await fetchData();
+      } else {
+        const saved = await Promise.all(projectsToSave.map(async project => {
+          const response = await syncToBackend('projects', 'PUT', project, project.id);
+          return await response.json() as Project;
+        }));
+        const byId = new Map(saved.map(project => [project.id, project]));
+        setProjects(previous => previous.map(project => byId.get(project.id) || project));
+        setSelectedProject(current => current && (byId.get(current.id) || current));
       }
-      setProjects(changedProjects);
-      setSelectedProject(current =>
-        current
-          ? changedProjects.find(project => project.id === current.id) || null
-          : null
-      );
       return true;
   }
 
@@ -1173,7 +1123,7 @@ function App() {
   const handleAddScheduleItem = (item: ScheduleItem) => {
       const newItem = { ...item, createdAt: new Date().toISOString(), userId: currentUser.id };
       setSchedule(p => [...p, newItem]);
-      void syncToBackendOrRollback('schedule', 'POST', newItem, undefined, '日程创建失败，已恢复服务器最新数据');
+      return syncToBackendOrRollback('schedule', 'POST', newItem, undefined, '日程创建失败，已恢复服务器最新数据');
   };
 
   const handleCompleteScheduleItem = (id: string) => {
@@ -1196,18 +1146,16 @@ function App() {
   const handleUpdateProduction = async (projProd: ProjectProduction) => {
       const normalized = normalizeProductionRecord(projProd);
       const request = getProductionWriteRequest(productionData, normalized);
-      setProductionData(prev => {
-          const exists = prev.find(i => i.id === normalized.id);
-          if (exists) return prev.map(i => i.id === normalized.id ? normalized : i);
-          return [...prev, normalized];
-      });
-      return syncToBackendOrRollback(
-        'production',
-        request.method,
-        normalized,
-        request.id,
-        '生产数据同步失败，已恢复服务器最新数据'
-      );
+      try {
+        const response = await syncToBackend('production', request.method, normalized, request.id);
+        const saved = normalizeProductionRecord(await response.json());
+        setProductionData(previous => previous.some(item => item.id === saved.id)
+          ? previous.map(item => item.id === saved.id ? saved : item) : [...previous, saved]);
+        return true;
+      } catch {
+        rollbackAfterSyncFailure('生产清单保存失败或已被他人更新，请核对最新数据');
+        return false;
+      }
   };
 
   const handleDeleteProduction = (projectId: string) => {
@@ -1240,12 +1188,14 @@ function App() {
             approval.id
           );
           const savedApproval = await response.json() as Approval;
+          if (savedApproval.actionExecutionStatus === 'Completed') void fetchData();
           setApprovals(previous => previous.map(item =>
             item.id === savedApproval.id ? savedApproval : item
           ));
           return true;
-      } catch {
-          rollbackAfterSyncFailure('审批更新失败，已恢复服务器最新数据');
+      } catch (error) {
+          const conflict = (error as { status?: number })?.status === 409;
+          rollbackAfterSyncFailure(conflict ? '审批已有更新，请重新打开后核对意见' : '审批更新失败，正在重新读取数据');
           return false;
       }
   };
@@ -1255,15 +1205,36 @@ function App() {
       void syncToBackendOrRollback('approvals', 'DELETE', {}, id, '审批删除失败，已恢复服务器最新数据').then((ok) => { if (ok) fetchData(); });
   };
 
-  const handleAddPayment = (payment: PaymentRecord) => {
-      const newPay = { ...payment, createdAt: new Date().toISOString(), creatorId: currentUser.id };
-      setPaymentRecords(p => [...p, newPay]);
-      void syncToBackendOrRollback('payments', 'POST', newPay, undefined, '回款记录创建失败，已恢复服务器最新数据');
+  const registerReceipt = async (id:string,input:object)=>{
+    try {
+      const saved=await apiJson<PaymentRecord>(API_URL+'/payments/'+encodeURIComponent(id)+'/receipts',{method:'POST',json:input});
+      writeGeneration.current++;
+      setPaymentRecords(prev=>prev.map(p=>p.id===id ? saved : p));
+    } catch(error){
+      if((error as {status?:number}).status===409) void fetchData();
+      throw error;
+    }
   };
 
-  const handleUpdatePayment = (payment: PaymentRecord) => {
-      setPaymentRecords(p => p.map(pr => pr.id === payment.id ? payment : pr));
-      void syncToBackendOrRollback('payments', 'PUT', payment, payment.id, '回款记录更新失败，已恢复服务器最新数据');
+  const remindApproval = async (approval:Approval)=>{
+    const updated=await apiJson<Approval>(API_URL+'/approvals/'+encodeURIComponent(approval.id)+'/remind',
+      {method:'POST',json:{revision:approval.revision??0}});
+    writeGeneration.current++;
+    setApprovals(prev=>prev.map(a=>a.id===updated.id?updated:a));
+    return updated;
+  };
+
+  const savePayment = async (payment: PaymentRecord, method: 'POST' | 'PUT') => {
+      try {
+          const response = await syncToBackend('payments', method, payment, method === 'PUT' ? payment.id : undefined);
+          const saved = await response.json() as PaymentRecord;
+          setPaymentRecords(previous => previous.some(item => item.id === saved.id)
+              ? previous.map(item => item.id === saved.id ? saved : item) : [...previous, saved]);
+          return true;
+      } catch (error) {
+          rollbackAfterSyncFailure(error instanceof Error ? error.message : '回款保存失败，请重试');
+          return false;
+      }
   };
 
   const handleDeletePayment = (id: string) => {
@@ -1277,12 +1248,12 @@ function App() {
 
   const handleAddWorkLog = (log: WorkLogEntry) => {
       setWorkLogs(p => [...p, log]);
-      void syncToBackendOrRollback('worklogs', 'POST', log, undefined, '工作记录创建失败，已恢复服务器最新数据');
+      return syncToBackendOrRollback('worklogs', 'POST', log, undefined, '工作记录创建失败，已恢复服务器最新数据');
   };
 
   const handleUpdateWorkLog = (log: WorkLogEntry) => {
       setWorkLogs(p => p.map(l => l.id === log.id ? log : l));
-      void syncToBackendOrRollback('worklogs', 'PUT', log, log.id, '工作记录更新失败，已恢复服务器最新数据');
+      return syncToBackendOrRollback('worklogs', 'PUT', log, log.id, '工作记录更新失败，已恢复服务器最新数据');
   };
 
   const handleDeleteWorkLog = (id: string) => {
@@ -1294,19 +1265,32 @@ function App() {
       });
   };
 
-  const handleSendMessage = (msg: ChatMessage) => {
-      setMessages(p => [...p, msg]);
-      void syncToBackendOrRollback('messages', 'POST', msg, undefined, '消息发送失败，已恢复服务器最新数据');
+  const handleSendMessage = async (msg: ChatMessage) => {
+      try {
+          const response = await syncToBackend('messages','POST',msg);
+          const saved = await response.json() as ChatMessage;
+          if(!chatSummary) setMessages(prev => prev.some(m=>m.id===saved.id) ? prev : [...prev,saved]);
+          return saved;
+      } catch {
+          // 服务端可能已落库但未收到响应。重试时仍用原消息 ID。
+          return false;
+      }
   };
 
   const handleDeleteMessage = (id: string) => {
       setMessages(p => p.filter(m => m.id !== id));
-      void syncToBackendOrRollback('messages', 'DELETE', {}, id, '消息删除失败，已恢复服务器最新数据');
+      return syncToBackendOrRollback('messages', 'DELETE', {}, id, '消息删除失败，已恢复服务器最新数据');
   };
 
-  const handleAddChannel = (ch: ChatChannel) => {
-      setChannels(p => [...p, ch]);
-      void syncToBackendOrRollback('channels', 'POST', ch, undefined, '频道创建失败，已恢复服务器最新数据');
+  const handleAddChannel = async (ch: ChatChannel) => {
+      try {
+        const saved = await (await syncToBackend('channels','POST',ch)).json() as ChatChannel;
+        setChannels(p=>p.some(c=>c.id===saved.id) ? p : [...p,saved]);
+        return saved.id;
+      } catch {
+        notify('会话创建失败，请重试','error');
+        return null;
+      }
   };
 
   const handleUpdateChannel = (ch: ChatChannel) => {
@@ -1337,7 +1321,7 @@ function App() {
 
   const handleRestoreRecycleItem = async (id: string) => {
       try {
-          await apiFetch(`${API_URL}/recycle_bin/restore/${id}`, {
+          await apiJson(`${API_URL}/recycle_bin/restore/${id}`, {
               method: 'POST'
           });
           notify('数据已成功恢复', 'success');
@@ -1347,7 +1331,7 @@ function App() {
 
   const handlePermanentDeleteRecycleItem = async (id: string) => {
       try {
-          await apiFetch(`${API_URL}/recycle_bin/${id}`, {
+          await apiJson(`${API_URL}/recycle_bin/${id}`, {
               method: 'DELETE'
           });
           notify('数据已永久删除', 'info');
@@ -1358,7 +1342,7 @@ function App() {
   const handleEmptyRecycleBin = async () => {
       if (!window.confirm("确定要彻底清空回收站吗？")) return;
       try {
-          await apiFetch(`${API_URL}/recycle_bin/empty/all`, {
+          await apiJson(`${API_URL}/recycle_bin/empty/all`, {
               method: 'DELETE'
           });
           notify('回收站已清空', 'success');
@@ -1385,16 +1369,17 @@ function App() {
       setAiMessages(prev => prev.filter(m => m.userId !== currentUser.id));
   };
 
-  const handleMarkChatRead = useCallback((channelId: string) => {
-      const now = new Date().toISOString();
-      setChatLastReadMap(prev => {
-          const updated = { ...prev, [channelId]: now };
-          setCurrentUser(curr => ({ ...curr, lastReadMap: updated }));
-          apiJson(`${API_URL}/auth/me`, {
-              method: 'PATCH',
-              json: { lastReadMap: updated }
-          }).catch(() => notify('聊天已读状态同步失败', 'error'));
-          return updated;
+  const lastSentRead = useRef(new Map<string,string>());
+  const handleMarkChatRead = useCallback((channelId: string, through: string) => {
+      if ((lastSentRead.current.get(channelId) || '') >= through) return;
+      lastSentRead.current.set(channelId,through);
+      void apiJson(`${API_URL}/auth/me`, {
+          method:'PATCH', json:{lastReadMap:{[channelId]:through}}
+      }).then(()=>{
+          setChatLastReadMap(prev => (prev[channelId] || '') >= through ? prev : {...prev,[channelId]:through});
+      }).catch(()=>{
+          if (lastSentRead.current.get(channelId)===through) lastSentRead.current.delete(channelId);
+          notify('聊天已读状态同步失败','error');
       });
   }, []);
 
@@ -1407,32 +1392,49 @@ function App() {
   };
 
   const handleSaveUserPrefs = async (newPrefs: UserPreferences) => {
-      setUserPrefs(newPrefs);
-      const updatedUser = { ...currentUser, preferences: newPrefs };
-      setCurrentUser(updatedUser);
       try {
-          await apiJson(`${API_URL}/auth/me`, {
+          const { user } = await apiJson<{ user: User }>(`${API_URL}/auth/me`, {
               method: 'PATCH',
               json: { preferences: newPrefs }
           });
-          localStorage.setItem(
-            `ierp_prefs_${currentUser.id}`,
-            JSON.stringify(newPrefs)
-          );
+          setUserPrefs({ ...INITIAL_USER_PREFS, ...user.preferences });
+          setCurrentUser(user);
+          localStorage.removeItem(`ierp_prefs_${currentUser.id}`);
           notify('偏好设置已同步', 'success');
-      } catch (e) { rollbackAfterSyncFailure('偏好设置同步失败，已恢复服务器最新数据'); }
+      } catch { notify('偏好设置保存失败，请重试', 'error'); }
   };
 
   const handleLogout = async () => {
     try {
-      await apiFetch(`${API_URL}/auth/logout`, { method: 'POST' });
-    } catch {}
+      const response = await apiFetch(`${API_URL}/auth/logout`, { method: 'POST' });
+      if (!response.ok && response.status !== 401) throw new Error('Logout failed');
+    } catch {
+      notify('退出失败，请检查连接后再试', 'error');
+      return;
+    }
+    activeSession.current = false;
+    window.location.reload();
     setIsAuthenticated(false);
     setCurrentUser(INITIAL_USERS[0]);
     setConnectionStatus('offline');
     notify('已退出', 'info');
   };
 
+  // iOS 键盘会改变可视区域，保留输入框所在的滚动容器。
+  useEffect(() => {
+    const viewport=window.visualViewport;
+    if(!viewport) return;
+    const update=()=>{
+      const style=document.documentElement.style;
+      style.setProperty('--workspace-height', viewport.height+'px');
+      style.setProperty('--workspace-top', viewport.offsetTop+'px');
+      document.documentElement.classList.toggle('keyboard-open',window.innerHeight-viewport.height>120);
+    };
+    update();
+    viewport.addEventListener('resize',update);
+    viewport.addEventListener('scroll',update);
+    return ()=>{viewport.removeEventListener('resize',update);viewport.removeEventListener('scroll',update);};
+  },[]);
   const handleNavigate = (view: string, context: NavigationContext = {}) => {
     if (view === 'projects') {
       setSelectedProject(context.projectId ? projects.find(project => project.id === context.projectId) || null : null);
@@ -1444,31 +1446,27 @@ function App() {
     const productionTarget = context.productionProjectId || context.projectId || null;
     const paymentProjectId = context.paymentProjectId || context.projectId;
     const paymentTarget = context.paymentId || paymentProjectId ? { paymentId: context.paymentId, projectId: paymentProjectId } : null;
+    setTargetApprovalId(view === 'approvals' ? context.approvalId : undefined);
     setTargetProductionProjectId(view === 'production' ? productionTarget : null);
     setTargetPaymentFocus(view === 'payments' ? paymentTarget : null);
+    if (view !== 'chat') setActiveChannelId('');
+    lastViewPollRef.current = 0;
     setActiveView(view);
     if (window.innerWidth < 768) setSidebarOpen(false);
   };
 
   const chatUnreadCount = useMemo(() => {
       if (!isAuthenticated) return 0;
-      let count = 0;
-      channels.forEach(c => {
-          if (c.id === activeChannelId) return;
-          const lastRead = chatLastReadMap[c.id] || '1970-01-01';
-          count += messages.filter(m => m.channelId === c.id && m.timestamp > lastRead).length;
-      });
-      return count;
-  }, [messages, channels, chatLastReadMap, activeChannelId, isAuthenticated]);
+      const visible = new Set(channels.map(c=>c.id));
+      if(chatSummary) return chatSummary.channels.reduce((sum,c)=>
+        sum+(visible.has(c.id) && c.latest>(chatLastReadMap[c.id]||'') ? c.unread : 0),0);
+      return messages.filter(m=>visible.has(m.channelId) && m.userId!==currentUser.id &&
+        m.timestamp>(chatLastReadMap[m.channelId] || '')).length;
+  }, [messages, channels, chatLastReadMap, currentUser.id, isAuthenticated,chatSummary]);
 
   const pendingApprovalCount = useMemo(() => {
     if (!isAuthenticated) return 0;
-    return approvals.filter(a => {
-        if (a.status !== 'Pending' || a.applicantId === currentUser.id) return false;
-        const outcomes = a.versions?.[0]?.outcomes || [];
-        const signedIds = outcomes.map(o => o.approverId);
-        return a.approverIds.includes(currentUser.id) && !signedIds.includes(currentUser.id);
-    }).length;
+    return approvals.filter(a => pendingApprovalIds(a).includes(currentUser.id)).length;
   }, [approvals, currentUser.id, isAuthenticated]);
 
   if (!isLoaded) {
@@ -1483,6 +1481,8 @@ function App() {
       return (
           <Login 
               onLogin={(u) => { 
+                  activeSession.current = true;
+                  setUserPrefs({ ...INITIAL_USER_PREFS, ...u.preferences });
                   setCurrentUser(u); 
                   setIsAuthenticated(true); 
                   setConnectionStatus('connecting');
@@ -1495,7 +1495,7 @@ function App() {
   }
 
   return (
-    <div className="flex min-h-[100dvh] bg-slate-200 dark:bg-slate-950 font-sans text-slate-900 dark:text-slate-100 transition-colors fixed inset-0">
+    <div className="erp-workspace flex min-h-[100dvh] bg-slate-200 dark:bg-slate-950 font-sans text-slate-900 dark:text-slate-100 transition-colors fixed inset-0">
       <NotificationToast notifications={notifications} onDismiss={dismissToast} />
       <Sidebar 
           activeView={activeView} 
@@ -1506,13 +1506,13 @@ function App() {
           onToggleCollapse={() => setSidebarCollapsed(prev => !prev)}
           currentUser={currentUser} 
           settings={displaySettings}
-          onOpenSettings={() => setIsSettingsOpen(true)} 
+          onOpenSettings={() => { setSidebarOpen(false); setIsSettingsOpen(true); }}
           onOpenUserPrefs={() => setIsUserPrefsOpen(true)} 
           onLogout={handleLogout} 
           chatUnreadCount={chatUnreadCount} 
           pendingApprovalCount={pendingApprovalCount}
       />
-      <div className="flex-1 flex flex-col h-[100dvh] overflow-hidden">
+      <div className="erp-pane flex-1 min-w-0 flex flex-col h-[100dvh] overflow-hidden">
         <Header 
             onMenuToggle={() => setSidebarOpen(!sidebarOpen)} 
             currentUser={currentUser} 
@@ -1529,7 +1529,7 @@ function App() {
             onOpenUserPrefs={() => setIsUserPrefsOpen(true)} 
             userPrefs={userPrefs} 
         />
-        <main className={`flex-1 overflow-y-auto ${activeView === 'chat' ? 'p-0' : 'p-4 md:p-8'}`}>
+        <main data-page={activeView} className={`min-h-0 min-w-0 flex-1 overflow-y-auto ${activeView === 'chat' ? 'p-0' : 'p-4 md:p-8'}`}>
           <Suspense fallback={<div className="p-8 text-sm font-black text-slate-400">正在加载模块...</div>}>
             {activeView === 'home' && (
               <HomeDashboard
@@ -1540,7 +1540,7 @@ function App() {
                 approvals={approvals}
                 archives={archives}
                 workLogs={workLogs}
-                messages={messages}
+                messageDays={chatSummary?.days} messages={messages}
                 channels={channels}
                 announcements={announcements}
                 currentUser={currentUser}
@@ -1553,17 +1553,17 @@ function App() {
               />
             )}
             {activeView === 'projects' && (selectedProject ? 
-                <ProjectWorkflow project={selectedProject} nodes={selectedProject.nodes} onUpdateNode={handleUpdateWorkflowNode} onUpdateProject={handleUpdateProject} onBack={() => { if (homeReturnDrilldown) { setSelectedProject(null); setActiveView('home'); } else { setSelectedProject(null); } }} backLabel={homeReturnDrilldown ? '返回首页明细' : '返回项目台账'} onAddArchive={handleAddArchive} onAddArchives={handleAddArchives} onDeleteArchive={handleDeleteArchive} archives={archives.filter(a => a.projectId === selectedProject.id)} currentUser={currentUser} users={users}/> :
-                <ProjectList projects={projects} users={users} clients={clients} onSelectProject={setSelectedProject} onAddUser={handleAddUser} onDeleteUser={handleDeleteUser} onAddProject={handleAddProject} onUpdateProject={handleUpdateProject} onDeleteProject={handleDeleteProject} currentUser={currentUser} onAddApproval={handleAddApproval}/>
+                <ProjectWorkflow project={selectedProject} nodes={selectedProject.nodes} onUpdateNode={handleUpdateWorkflowNode} onAddWorkflowAttachment={handleAddWorkflowAttachment} onUpdateProject={handleUpdateProject} onBack={() => { if (homeReturnDrilldown) { setSelectedProject(null); setActiveView('home'); } else { setSelectedProject(null); } }} backLabel={homeReturnDrilldown ? '返回首页明细' : '返回项目台账'} onAddArchive={handleAddArchive} onAddArchives={handleAddArchives} onDeleteArchive={handleDeleteArchive} archives={archives.filter(a => a.projectId === selectedProject.id)} currentUser={currentUser} users={users}/> :
+                <ProjectList projects={projects} users={users} clients={clients} onSelectProject={setSelectedProject} onAddUser={handleAddUser} onDeleteUser={handleDeleteUser} onAddProject={handleAddProject} onUpdateProject={handleUpdateProject} onDeleteProject={handleDeleteProject} currentUser={currentUser}/>
             )}
             {activeView === 'production' && <ProductionProgress projects={projects} productionData={productionData} onUpdateProject={handleUpdateProduction} onDeleteProjectProduction={handleDeleteProduction} currentUser={currentUser} initialProjectId={targetProductionProjectId} />}
-            {activeView === 'approvals' && <ApprovalManager approvals={approvals} users={users} currentUser={currentUser} onAddApproval={handleAddApproval} onUpdateApproval={handleUpdateApproval} onDeleteApproval={onDeleteApproval} />}
-            {activeView === 'payments' && <PaymentDashboard payments={paymentRecords} projects={projects} users={users} clients={clients} archives={archives} onAddPayment={handleAddPayment} onUpdatePayment={handleUpdatePayment} onDeletePayment={handleDeletePayment} currentUser={currentUser} focusTarget={targetPaymentFocus} />}
+            {activeView === 'approvals' && <ApprovalManager onRemind={remindApproval} initialApprovalId={targetApprovalId} approvals={approvals} users={users} currentUser={currentUser} onAddApproval={handleAddApproval} onUpdateApproval={handleUpdateApproval} onDeleteApproval={onDeleteApproval} />}
+            {activeView === 'payments' && <PaymentDashboard onReceipt={registerReceipt} payments={paymentRecords} projects={projects} users={users} clients={clients} archives={archives} onAddPayment={payment => savePayment(payment, 'POST')} onUpdatePayment={payment => savePayment(payment, 'PUT')} onDeletePayment={handleDeletePayment} currentUser={currentUser} focusTarget={targetPaymentFocus} />}
             {activeView === 'schedule' && <DailySchedule schedule={schedule} projects={projects} users={users} onCompleteItem={handleCompleteScheduleItem} onDeleteItem={handleDeleteScheduleItem} onAddItem={handleAddScheduleItem} currentUser={currentUser} onDeleteUser={handleDeleteUser}/>}
             {/* Fix: Changed handleUpdateLog to handleUpdateWorkLog to match defined function name */}
             {activeView === 'worklogs' && <WorkLogManager logs={workLogs} users={users} currentUser={currentUser} onAddLog={handleAddWorkLog} onUpdateLog={handleUpdateWorkLog} onDeleteLog={handleDeleteWorkLog} />}
-            {activeView === 'chat' && <TeamChat currentUser={currentUser} messages={messages} channels={channels} projects={projects} users={users} onSendMessage={handleSendMessage} onDeleteMessage={handleDeleteMessage} onAddChannel={handleAddChannel} onUpdateChannel={handleUpdateChannel} lastReadMap={chatLastReadMap} onMarkRead={handleMarkChatRead} onDeleteChannel={handleDeleteChannel} activeChannelId={activeChannelId} onChannelSelect={setActiveChannelId} announcements={announcements} onAddAnnouncement={handleAddAnnouncement} onUpdateAnnouncement={handleUpdateAnnouncement} onDeleteAnnouncement={handleDeleteAnnouncement}/>}
-            {activeView === 'email' && <EmailClient currentUser={currentUser} />}
+            {activeView === 'chat' && <TeamChat summary={chatSummary} drafts={drafts} setDrafts={setDrafts} currentUser={currentUser} messages={messages} channels={channels} projects={projects} users={users} onSendMessage={handleSendMessage} onDeleteMessage={handleDeleteMessage} onAddChannel={handleAddChannel} onUpdateChannel={handleUpdateChannel} lastReadMap={chatLastReadMap} onMarkRead={handleMarkChatRead} onDeleteChannel={handleDeleteChannel} activeChannelId={activeChannelId} onChannelSelect={setActiveChannelId} announcements={announcements} onAddAnnouncement={handleAddAnnouncement} onUpdateAnnouncement={handleUpdateAnnouncement} onDeleteAnnouncement={handleDeleteAnnouncement}/>}
+            {activeView === 'email' && <EmailClient currentUser={currentUser} draft={mailDraft} setDraft={setMailDraft} isSending={sendingMail} setIsSending={setSendingMail} />}
             {activeView === 'archives' && <EngineeringArchives archives={archives.filter(item => item.category !== 'Media')} projects={projects} onAddArchive={handleAddArchive} onDeleteArchive={handleDeleteArchive} onRenameArchive={handleRenameArchive} currentUser={currentUser} />}
             {activeView === 'clients' && <ClientManager clients={clients} onAddClient={handleAddClient} onUpdateClient={handleUpdateClient} onAddContact={handleAddContact} onDeleteClient={handleDeleteClient} currentUser={currentUser} />}
             {activeView === 'equipment' && <EquipmentLibrary equipmentList={equipment} onAddEquipment={handleAddEquipment} onUpdateEquipment={handleUpdateEquipment} onDeleteEquipment={handleDeleteEquipment} currentUser={currentUser} />}
@@ -1573,6 +1573,8 @@ function App() {
             {activeView === 'recycle_bin' && <RecycleBin items={recycleBin} currentUser={currentUser} onRestore={handleRestoreRecycleItem} onPermanentDelete={handlePermanentDeleteRecycleItem} onEmpty={handleEmptyRecycleBin} />}
           </Suspense>
         </main>
+        {!(activeView==='chat' && activeChannelId) && <MobileNav user={currentUser} view={activeView} unread={chatUnreadCount}
+          pending={pendingApprovalCount} navigate={handleNavigate} openMenu={()=>setSidebarOpen(true)}/>}
       </div>
       <Suspense fallback={null}>
         <SystemSettings isOpen={isSettingsOpen} onClose={() => setIsSettingsOpen(false)} settings={appSettings} onSave={handleSaveSettings} />

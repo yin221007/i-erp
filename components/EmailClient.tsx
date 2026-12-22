@@ -5,11 +5,16 @@ import { User, EmailConfig, EmailMessage } from '../types';
 import { formatBeijingTime } from '../constants';
 import { API_URL, apiFetch } from '../lib/api';
 
+type MailDraft = {to:string;subject:string;body:string};
 interface EmailClientProps {
+  draft: MailDraft;
+  setDraft: React.Dispatch<React.SetStateAction<MailDraft>>;
+  isSending: boolean;
+  setIsSending: (value:boolean)=>void;
   currentUser: User;
 }
 
-const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
+const EmailClient: React.FC<EmailClientProps> = ({ currentUser, draft, setDraft, isSending, setIsSending }) => {
   const [activeTab, setActiveTab] = useState<'inbox' | 'compose' | 'settings'>('inbox');
   const [config, setConfig] = useState<EmailConfig | null>(null);
   
@@ -18,7 +23,7 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
   const [selectedMessage, setSelectedMessage] = useState<EmailMessage | null>(null);
   const [isLoadingMessage, setIsLoadingMessage] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [isSending, setIsSending] = useState(false);
+
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // 物理锁：防止组件并发导致 IMAP 握手冲突
@@ -35,10 +40,8 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
       imapPort: 993,
   });
 
-  // 撰写邮件状态
-  const [composeTo, setComposeTo] = useState('');
-  const [composeSubject, setComposeSubject] = useState('');
-  const [composeBody, setComposeBody] = useState('');
+  // 只在登录会话内保留正文，切换模块不会丢失，也不落入浏览器持久存储。
+  const {to:composeTo, subject:composeSubject, body:composeBody} = draft;
 
   // 加载配置
   useEffect(() => {
@@ -143,6 +146,7 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
   };
 
   const handleSendEmail = async () => {
+      if (isSending) return;
       if (!composeTo || !composeSubject || !composeBody) {
           alert("请完善收件人、主题及正文内容");
           return;
@@ -151,6 +155,7 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
       try {
           const res = await apiFetch(`${API_URL}/email/send`, {
               method: 'POST',
+              ...(typeof AbortSignal.timeout==='function' ? {signal:AbortSignal.timeout(60000)} : {}),
               json: {
                   to: composeTo,
                   subject: composeSubject,
@@ -159,9 +164,8 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
           });
           if (res.ok) {
               alert("业务函件已成功发出");
-              setComposeTo('');
-              setComposeSubject('');
-              setComposeBody('');
+              // 迟到的成功回执不能清空已经改写的下一封草稿。
+              setDraft(current => current === draft ? {to:'',subject:'',body:''} : current);
               setActiveTab('inbox');
           } else {
               const err = await res.json();
@@ -169,7 +173,7 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
           }
       } catch (error) {
           console.error("发送错误", error);
-          alert("连接超时，请核对您的网络环境");
+          alert("发送状态未确认，草稿已保留。请先查收件结果，避免重复发送。");
       } finally {
           setIsSending(false);
       }
@@ -422,7 +426,7 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
                                   className="flex-1 text-xs md:text-sm py-2 bg-transparent outline-none text-slate-900 dark:text-white font-black border-b border-slate-200 dark:border-slate-700 focus:border-primary-500 transition-all"
                                   placeholder="业务方邮件地址..."
                                   value={composeTo}
-                                  onChange={e => setComposeTo(e.target.value)}
+                                  onChange={e => setDraft({...draft,to:e.target.value})}
                               />
                           </div>
                           <div className="flex items-center gap-3">
@@ -431,7 +435,7 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
                                   className="flex-1 text-sm md:text-xl font-black py-1.5 bg-transparent outline-none text-slate-900 dark:text-white focus:border-b focus:border-primary-500 transition-all"
                                   placeholder="业务函件正式名称..."
                                   value={composeSubject}
-                                  onChange={e => setComposeSubject(e.target.value)}
+                                  onChange={e => setDraft({...draft,subject:e.target.value})}
                               />
                           </div>
                       </div>
@@ -439,7 +443,7 @@ const EmailClient: React.FC<EmailClientProps> = ({ currentUser }) => {
                           className="flex-1 p-5 md:p-12 resize-none outline-none text-slate-800 dark:text-slate-100 bg-transparent text-sm md:text-base leading-relaxed custom-scrollbar font-medium"
                           placeholder="请在此输入您的业务邮件内容..."
                           value={composeBody}
-                          onChange={e => setComposeBody(e.target.value)}
+                          onChange={e => setDraft({...draft,body:e.target.value})}
                       />
                       <div className="p-4 md:p-8 border-t border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 flex justify-end gap-3 md:gap-6 transition-all shrink-0">
                           <button onClick={() => setActiveTab('inbox')} className="px-6 py-2.5 md:px-8 md:py-3 text-slate-500 font-black uppercase tracking-widest text-[10px] hover:bg-slate-100 rounded-xl transition-all">返回收件箱</button>

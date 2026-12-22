@@ -5,14 +5,11 @@ import { WorkflowNode, TaskStatus, Client, Equipment, Project, DocItem, Schedule
 export const MAX_FILE_SIZE = 50 * 1024 * 1024 * 1024; 
 
 // --- 严格北京时间助手 (Asia/Shanghai) ---
-export const getBeijingDateString = () => {
-    return new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Shanghai',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit'
-    }).format(new Date());
-};
+const businessDate = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+});
+export const getBeijingDateString = (date = new Date()) =>
+    Number.isFinite(date.getTime()) ? businessDate.format(date) : '';
 
 export const formatBeijingTime = (isoString: string, options: Intl.DateTimeFormatOptions = {}) => {
     if (!isoString) return '';

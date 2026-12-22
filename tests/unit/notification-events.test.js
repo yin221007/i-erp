@@ -1,3 +1,4 @@
+import {createRuntimeHealth} from '../../server/services/runtime-health.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createNotificationDispatcher } from '../../server/services/notification-events.js';
@@ -51,6 +52,7 @@ function createHarness(options) {
   };
   const dispatch = createNotificationDispatcher({
     pool: new NotificationPool(options),
+    health:options.health,
     pushService,
     logger: {
       error(...args) {
@@ -255,4 +257,31 @@ test('push delivery failures are logged without rejecting the saved event', asyn
     actor: { id: 'sender', nickname: '张三' }
   }));
   assert.equal(errors.length, 1);
+});
+
+test('顺序审批退回后原链重提，旧签署不阻止通知首位审核人', async () => {
+  const {dispatch, deliveries} = createHarness({users:[user('first'),user('second'),user('sender')]});
+  const previousRecord = { id:'a', applicantId:'sender', title:'设备', status:'Returned', strategy:'SEQUENTIAL',
+    approverIds:['first','second'], versions:[{version:1,outcomes:[{approverId:'first'},{approverId:'second'}]}] };
+  await dispatch('approvals', {...previousRecord, status:'Pending', versions:[{version:2,outcomes:[]}, ...previousRecord.versions]},
+    'update',{previousRecord, actor:{id:'sender'}});
+  assert.deepEqual(deliveries.map(d=>d.config.pushPlusToken),['token-first']);
+});
+
+test('催办只提醒尚未签署的当前审核人，外部通知不带申请内容',async()=>{
+  const {dispatch,deliveries}=createHarness({users:[user('owner'),user('a'),user('b'),user('c')]});
+  await dispatch('approvals',{id:'a1',title:'敏感内容',applicantId:'owner',status:'Pending',
+    strategy:'SEQUENTIAL',approverIds:['a','b','c'],versions:[{outcomes:[{approverId:'a'}]}]},'remind',{actor:{id:'owner'}});
+  assert.deepEqual(deliveries.map(d=>d.config.pushPlusToken),['token-b']);
+  assert.doesNotMatch(JSON.stringify(deliveries[0].message),/敏感内容/);
+});
+
+test('通知失败计入运行概况，日志中不保留收件人、内容或推送密钥',async()=>{
+  const health=createRuntimeHealth();
+  const {dispatch,errors}=createHarness({health,users:[user('private-recipient')],channels:[{id:'room',type:'General'}],failDelivery:true});
+  await dispatch('messages',{channelId:'room',content:'私密内容'},'create');
+  const stats=health.snapshot();
+  assert.equal(stats.notifications.failed,1);
+  assert.equal(stats.notifications.sent,0);
+  assert.doesNotMatch(JSON.stringify({stats,errors}),/private-recipient|私密内容|token|provider unavailable/);
 });

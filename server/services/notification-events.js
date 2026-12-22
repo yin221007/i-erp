@@ -1,3 +1,4 @@
+import { pendingApprovalIds as currentApproverIds } from '../../lib/approval-flow.js';
 function parseRecord(value) {
   if (value && typeof value === 'object') return structuredClone(value);
   return JSON.parse(value);
@@ -22,28 +23,6 @@ function notificationEnabled(user, category) {
   return user?.preferences?.types?.[category] !== false;
 }
 
-function currentOutcomes(approval) {
-  if (!Array.isArray(approval?.versions)) return [];
-  return approval.versions.flatMap(version =>
-    Array.isArray(version?.outcomes) ? version.outcomes : []
-  );
-}
-
-function currentApproverIds(approval) {
-  if (approval?.status !== 'Pending') return [];
-  const approverIds = Array.isArray(approval.approverIds)
-    ? approval.approverIds
-    : [];
-  const signedIds = new Set(
-    currentOutcomes(approval).map(outcome => outcome?.approverId)
-  );
-  const unsignedIds = approverIds.filter(id => !signedIds.has(id));
-  if (approval.strategy === 'SEQUENTIAL') {
-    return unsignedIds.length > 0 ? [unsignedIds[0]] : [];
-  }
-  return unsignedIds;
-}
-
 function approvalStatusLabel(status) {
   if (status === 'Approved') return '已通过';
   if (status === 'Rejected') return '已驳回';
@@ -54,6 +33,7 @@ function approvalStatusLabel(status) {
 export function createNotificationDispatcher({
   pool,
   pushService,
+  health,
   logger = console
 }) {
   async function loadUsers() {
@@ -82,12 +62,10 @@ export function createNotificationDispatcher({
           user.preferences.webhooks,
           message
         );
-      } catch (error) {
-        logger.error('[Notification] Delivery failed', {
-          category,
-          userId: user.id,
-          error: String(error?.message || 'Unknown push error').slice(0, 200)
-        });
+        health?.record('sent');
+      } catch {
+        health?.record('failed');
+        logger.error('[Notification] Delivery failed', {category});
       }
     }));
   }
@@ -130,6 +108,12 @@ export function createNotificationDispatcher({
   }
 
   async function dispatchApproval(users, approval, action, context) {
+    if(action==='remind'){
+      await deliver(users,new Set(currentApproverIds(approval)),'approval',{
+        title:'i ERP 审批催办',content:'有申请正在等您处理，请登录审批中心查看。'
+      },context?.actor?.id);
+      return;
+    }
     if (!['create', 'update'].includes(action)) return;
     const previous = context?.previousRecord || null;
     const actorId = context?.actor?.id;
@@ -170,13 +154,9 @@ export function createNotificationDispatcher({
       } else {
         await dispatchApproval(users, record, action, context);
       }
-    } catch (error) {
-      logger.error('[Notification] Event dispatch failed', {
-        resource,
-        recordId: record?.id,
-        error: String(error?.message || 'Unknown notification error')
-          .slice(0, 200)
-      });
+    } catch {
+      health?.record('dispatchErrors');
+      logger.error('[Notification] Event dispatch failed', {resource});
     }
   };
 }

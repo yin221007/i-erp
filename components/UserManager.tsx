@@ -1,3 +1,4 @@
+import Avatar from './Avatar';
 import React, { useState, useRef } from 'react';
 import { User, UserRole, UserPermission } from '../types';
 import { Search, Plus, Edit2, Trash2, Save, X, Shield, User as UserIcon, Building2, Upload, Lock, Users } from 'lucide-react';
@@ -158,7 +159,7 @@ const UserManager: React.FC<UserManagerProps> = ({ users, currentUser, onAddUser
       if (!currentUser.isDefaultAdmin) return alert("权限不足：仅超级管理员可注销用户账户。");
       if (id === currentUser.id) return alert("无法删除当前登录的超级管理员账户。");
       
-      if (window.confirm(`超级管理员确认：您正在注销用户 "${user?.nickname}"。该操作将抹除此人的登录权限及所有私人数据索引，确定执行吗？`)) {
+      if (window.confirm(`确认注销“${user?.nickname}”的账号？注销后将结束登录会话，账号移入回收站。`)) {
           onDeleteUser(id);
       }
   };
@@ -170,7 +171,7 @@ const UserManager: React.FC<UserManagerProps> = ({ users, currentUser, onAddUser
                <h2 className="text-3xl font-black text-slate-900 dark:text-white transition-colors">用户权限管理</h2>
                <p className="text-slate-500 dark:text-slate-400 mt-1 font-medium transition-colors">当前已占用普通管理员名额：<span className="text-primary-600 font-black">{adminCount} / 8</span></p>
             </div>
-            <div className="flex items-center space-x-3 w-full md:w-auto">
+            <div className="erp-tools flex items-center space-x-3 w-full md:w-auto">
                 <div className="relative flex-1 md:w-64">
                     <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
                     <input 
@@ -213,7 +214,7 @@ const UserManager: React.FC<UserManagerProps> = ({ users, currentUser, onAddUser
                         <div className="flex items-center gap-5 mb-6 transition-all">
                             <div className="relative">
                                 <div className="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-700 border-2 border-white dark:border-slate-600 shadow-sm overflow-hidden flex-shrink-0 transition-transform group-hover:scale-105">
-                                    <img src={user.avatar} alt={user.nickname} className="w-full h-full object-cover" />
+                                    <Avatar url={user.avatar} name={user.nickname}/>
                                 </div>
                                 <div className={`absolute bottom-0 right-0 w-4 h-4 rounded-full border-2 border-white dark:border-slate-800 ${online ? 'bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.8)]' : 'bg-slate-400'}`} />
                             </div>

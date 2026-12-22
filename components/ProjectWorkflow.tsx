@@ -14,6 +14,7 @@ interface ProjectWorkflowProps {
   onUpdateProject?: (project: Project) => boolean | Promise<boolean>;
   onBack: () => void;
   onAddArchive: (archive: ArchiveItem) => boolean | Promise<boolean>;
+  onAddWorkflowAttachment: (projectId: string, nodeId: string, attachment: Attachment) => Promise<void>;
   onAddArchives?: (archives: ArchiveItem[]) => boolean | Promise<boolean>;
   onDeleteArchive: (
     id: string,
@@ -29,7 +30,7 @@ interface ProjectWorkflowProps {
   backLabel?: string;
 }
 
-const ProjectWorkflow: React.FC<ProjectWorkflowProps> = ({ project, nodes, onUpdateNode, onUpdateProject, onBack, onAddArchive, onAddArchives, onDeleteArchive, archives, currentUser, users = [], backLabel = '返回项目台账' }) => {
+const ProjectWorkflow: React.FC<ProjectWorkflowProps> = ({ project, nodes, onUpdateNode, onUpdateProject, onBack, onAddArchive, onAddWorkflowAttachment, onAddArchives, onDeleteArchive, archives, currentUser, users = [], backLabel = '返回项目台账' }) => {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<'workflow' | 'media'>('workflow');
   const [taskFilter, setTaskFilter] = useState<'All' | 'Key' | 'Pending' | 'Mine'>('All');
@@ -377,9 +378,8 @@ const ProjectWorkflow: React.FC<ProjectWorkflowProps> = ({ project, nodes, onUpd
           isOpen={!!selectedNode} 
           onClose={() => setSelectedNodeId(null)}
           onUpdate={onUpdateNode}
-          onAddArchive={onAddArchive}
+          onAddAttachment={onAddWorkflowAttachment}
           onDeleteArchive={onDeleteArchive}
-          projectName={project.name}
           projectId={project.id}
           currentUser={currentUser}
           users={users} 

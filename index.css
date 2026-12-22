@@ -106,3 +106,90 @@ body[data-theme="cyan"] {
   --color-primary-600: #0891b2; --color-primary-700: #0e7490; --color-primary-800: #155e75;
   --color-primary-900: #164e63; --color-primary-950: #083344;
 }
+
+
+/* 设备卡复用原表的编辑控件，屏幕宽度不改变设备顺序或权限。 */
+.device-actions, .device-actions tbody {display:block}
+.device-actions tr {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem}
+.device-actions td {display:block;min-width:0;border:0;padding:0;white-space:normal}
+.device-actions td::before {display:block;color:inherit;opacity:.75;font-size:.8125rem;margin-bottom:.2rem}
+.device-actions td:first-child {grid-column:1/-1}
+.device-actions td:nth-child(1)::before {content:'生产备注'}
+.device-actions td:nth-child(2)::before {content:'设备来源'}
+.device-actions td:nth-child(3)::before {content:'外协安装'}
+.device-actions td:nth-child(4)::before {content:'生产状态'}
+.device-actions td:nth-child(5)::before {content:'发货状态'}
+.device-actions :is(select,button) {width:100%;min-height:44px;overflow-wrap:anywhere}
+.device-actions button[aria-label^="修改设备"] {width:44px}
+.erp-workspace :focus-visible {outline:2px solid var(--color-primary-500);outline-offset:2px}
+.approval-footer {padding-bottom:max(.75rem,env(safe-area-inset-bottom))}
+.approval-footer button {letter-spacing:normal;font-size:.9375rem;padding:.75rem 1rem;justify-content:center}
+@media (max-width:767px) {
+  .erp-workspace, .erp-workspace .erp-pane, .erp-workspace .fixed.inset-0 {
+    min-height:0; height:var(--workspace-height,100dvh); bottom:auto;
+  }
+  .erp-workspace, .erp-workspace .fixed.inset-0 {top:var(--workspace-top,0px)}
+  .erp-pane,.chat-room {padding-top:env(safe-area-inset-top)}
+  .mobile-nav,.chat-footer {padding-bottom:max(.375rem, env(safe-area-inset-bottom))}
+  .mobile-nav button[aria-current] {background:var(--color-primary-50);color:var(--color-primary-800)}
+  .keyboard-open .mobile-nav {display:none}
+  .erp-pane main {padding-inline:12px;scroll-padding-block:1rem;overscroll-behavior-y:contain}
+  .erp-pane main[data-page=chat] {padding:0}
+  .erp-pane main :where(h2) {overflow-wrap:anywhere}
+  .erp-pane main h2.text-3xl {font-size:1.4rem;line-height:1.35}
+  .erp-workspace :is(input:not([type=checkbox],[type=radio],[type=file]),select,textarea), #root form input:not([type=checkbox],[type=radio],[type=file]) {
+    min-width:0;max-width:100%;font-size:max(16px,1rem);min-height:44px
+  }
+  .erp-workspace :is(button,a[download]) {min-height:44px;min-width:44px;touch-action:manipulation}
+  .erp-workspace :is(input[type=checkbox],input[type=radio]) {width:20px;height:20px;flex-shrink:0}
+  .erp-workspace :is(.text-\[9px\],.text-\[10px\]) {font-size:.8125rem;letter-spacing:normal}
+  .erp-tools {flex-wrap:wrap;gap:.5rem;overflow:visible;justify-content:flex-start}
+  .erp-tools>.relative:first-child {flex:1 0 100%;min-width:0}
+  .erp-tools>:not([hidden]) {margin-left:0;max-width:100%}
+  .erp-tools button {padding:.625rem .75rem}
+  .erp-tools select {flex:1;max-width:100%}
+  .erp-workspace .payment-metrics {grid-template-columns:repeat(2,minmax(0,1fr));gap:.5rem;margin-bottom:1rem}
+  .payment-metrics>div {padding:.65rem;border-radius:14px}
+  .payment-metrics>div>div {margin:0 0 .25rem}
+  .payment-metrics>div>.mt-4, .payment-metrics svg {display:none}
+  .payment-metrics>div>p {font-size:clamp(.95rem,4vw,1.15rem);line-height:1.45;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+  .approval-center>div:first-child {flex-direction:row;padding:.65rem .8rem;gap:.5rem;border-radius:16px}
+  .approval-center>div:first-child>div>div:first-child,.approval-center>div:first-child h2+div {display:none}
+  .approval-center>div:first-child h2 {font-size:1.125rem;letter-spacing:normal}
+  .approval-center>div:first-child button,.approval-center button.whitespace-nowrap {padding:.5rem .65rem;letter-spacing:normal}
+  .approval-center .approval-footer button {flex:1;padding:.6rem .25rem;font-size:.875rem;gap:.25rem}
+  .approval-center .approval-footer svg {display:none}
+  .approval-center [role=dialog] .p-8 {padding:1rem;border-radius:18px}
+  .approval-center [role=dialog] .p-6 {padding:.75rem}
+  .approval-center h4.truncate {white-space:normal;overflow-wrap:anywhere}
+  .chat-room {border:0;border-radius:0}
+  .chat-room>div:first-child {padding-inline:.5rem;gap:.25rem}
+  .chat-room>div:first-child>div {gap:.25rem}
+  .chat-room>div:first-child h2 {font-size:1rem}
+  .chat-footer {padding:8px 8px max(8px,env(safe-area-inset-bottom))}
+  .chat-composer button {padding:.5rem;border-radius:12px}
+  .chat-composer button[title="表情"] {display:none}
+  .chat-composer>div {min-width:0}
+  .chat-composer textarea {padding:.625rem;display:block;line-height:1.4;field-sizing:content}
+  .erp-pane main[data-page=home] .rounded-3xl {border-radius:1rem}
+  .erp-pane main[data-page=docs] .p-20 {padding:2rem 1rem}
+  .erp-workspace [role=dialog] {scroll-padding-bottom:1.5rem}
+}
+@media (prefers-reduced-motion:reduce) {
+  .erp-workspace *, .erp-workspace *::before {animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+}
+
+@media(max-width:767px){
+  .home-intro {display:none}
+  .home-metrics {grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .home-metrics>button {min-width:0;padding:.75rem;overflow-wrap:anywhere}
+  .home-metrics>button>div:first-child {display:none}
+  .home-metrics>button>p:nth-child(3) {font-size:1.05rem;line-height:1.5}
+  .erp-workspace .erp-pane:has(.chat-room) > header {display:none}
+  .erp-workspace .chat-room {z-index:45}
+  .erp-workspace .chat-room h2 {line-height:1.4;overflow:visible;white-space:normal}
+  .erp-workspace .chat-room>div:first-child {height:auto;min-height:3.5rem}
+  .erp-workspace .erp-tools>:not([hidden]) {margin-left:0}
+  .erp-workspace .approval-center button.whitespace-nowrap {flex-shrink:0}
+  .erp-workspace .approval-center>div:has(>button.whitespace-nowrap) {max-width:100%}
+}

@@ -12,7 +12,7 @@ interface DailyScheduleProps {
   users: UserType[];
   onCompleteItem: (id: string) => void; 
   onDeleteItem: (id: string) => void;
-  onAddItem: (item: ScheduleItem) => void;
+  onAddItem: (item: ScheduleItem) => Promise<boolean>;
   currentUser: UserType;
   onDeleteUser: (userId: string) => void;
 }
@@ -20,7 +20,7 @@ interface DailyScheduleProps {
 const DailySchedule: React.FC<DailyScheduleProps> = ({ schedule, projects, users, onCompleteItem, onDeleteItem, onAddItem, currentUser, onDeleteUser }) => {
   const isRegularUser = currentUser.role !== 'Admin';
   
-  const [selectedManager, setSelectedManager] = useState<string | null>(isRegularUser ? currentUser.nickname : null);
+  const [selectedManager, setSelectedManager] = useState<string | null>(isRegularUser || window.innerWidth<768 ? currentUser.nickname : null);
   
   const parseDateString = (dateStr: string) => {
       const [y, m, d] = dateStr.split('-').map(Number);
@@ -116,7 +116,10 @@ const DailySchedule: React.FC<DailyScheduleProps> = ({ schedule, projects, users
       return projects.filter(p => p.manager === managerToFilter);
   }, [projects, selectedManager, isRegularUser, currentUser]);
 
-  const handleSaveItem = () => {
+  const [saving,setSaving]=useState(false);
+  const handleSaveItem = async () => {
+    if (saving) return;
+    if (!newItemData.date || !newItemData.time) return alert('请选择日程日期和时间');
     if (!newItemData.title) return alert("请输入事项内容");
     const newItem: ScheduleItem = {
         id: Math.random().toString(36).substr(2, 9),
@@ -128,8 +131,11 @@ const DailySchedule: React.FC<DailyScheduleProps> = ({ schedule, projects, users
         assignee: !newItemData.projectId ? (selectedManager || currentUser.nickname) : undefined,
         isCompleted: false
     };
-    onAddItem(newItem);
-    setIsAddModalOpen(false);
+    if (schedule.some(s=>s.date===newItem.date && s.time===newItem.time && !s.isCompleted &&
+      s.assignee===newItem.assignee && s.projectId===newItem.projectId) && !confirm('同一时间已有安排，仍要添加吗？')) return;
+    setSaving(true);
+    try { if (await onAddItem(newItem)) setIsAddModalOpen(false); }
+    finally {setSaving(false);}
   };
 
   const calendarGrid = useMemo(() => {
@@ -287,7 +293,7 @@ const DailySchedule: React.FC<DailyScheduleProps> = ({ schedule, projects, users
                   </div>
                   <div className="flex justify-end gap-5 mt-12 pt-8 border-t dark:border-slate-700 transition-all">
                       <button onClick={() => setIsAddModalOpen(false)} className="px-10 py-4 text-slate-500 font-black uppercase tracking-widest text-xs">取消</button>
-                      <button onClick={handleSaveItem} className="px-14 py-4 bg-primary-600 text-white rounded-2xl hover:bg-primary-700 shadow-2xl shadow-primary-500/30 font-black active:scale-95 uppercase tracking-widest text-xs">同步至工作台</button>
+                      <button disabled={saving} onClick={handleSaveItem} className="px-14 py-4 bg-primary-600 text-white rounded-2xl hover:bg-primary-700 shadow-2xl shadow-primary-500/30 font-black active:scale-95 uppercase tracking-widest text-xs">同步至工作台</button>
                   </div>
               </div>
           </div>

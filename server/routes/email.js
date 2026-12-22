@@ -25,9 +25,8 @@ export function sanitizeEmailHtml(value) {
 }
 
 function safeDownloadName(value) {
-  return String(value || 'attachment')
-    .replace(/[\r\n/\\"]/g, '_')
-    .slice(0, 180);
+  const name = String(value || 'attachment').toWellFormed().replace(/[\r\n/\\"]/g, '_');
+  return Array.from(name).slice(0, 180).join('');
 }
 
 async function loadMailConfig(pool, userId) {
@@ -48,7 +47,7 @@ function sendMailError(res, error) {
   const message = String(error?.message || 'Mail operation failed');
   const authenticationFailure =
     /login failed|authenticate|authentication/i.test(message);
-  const statusCode = authenticationFailure ? 401 : error.statusCode || 500;
+  const statusCode = authenticationFailure ? 422 : error.statusCode || 500;
   return res.status(statusCode).json({
     error: authenticationFailure
       ? '邮箱认证失败，请核对授权码'
@@ -96,7 +95,7 @@ export function createEmailRouter({ pool, mailService }) {
           req.params.part
         );
         res.set('Content-Type', download.meta?.contentType || 'application/octet-stream');
-        res.set('Content-Disposition', `attachment; filename="${safeDownloadName(download.filename)}"`);
+        res.set('Content-Disposition',  `attachment; filename="attachment"; filename*=UTF-8''${encodeURIComponent(safeDownloadName(download.filename)).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16))}`);
         res.set('X-Content-Type-Options', 'nosniff');
         res.on('finish', () => download.cleanup());
         res.on('close', () => download.cleanup());

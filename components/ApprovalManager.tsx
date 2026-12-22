@@ -1,3 +1,8 @@
+import Avatar from './Avatar';
+import { pendingApprovalIds, eligibleApprover, validateReviewers } from '../lib/approval-flow.js';
+import { getArchiveUrl } from '../lib/archive-url';
+const Office = React.lazy(() => import('./ArchiveOfficePreview'));
+const Pdf = React.lazy(() => import('./PdfPreview'));
 
 import React, { useState, useMemo, useRef } from 'react';
 import { Approval, ApprovalStatus, ApprovalType, User, Attachment, ApprovalStrategy, ApprovalOutcome, ApprovalTemplate } from '../types';
@@ -13,6 +18,8 @@ const PRESET_TEMPLATES: ApprovalTemplate[] = [
 ];
 
 interface ApprovalManagerProps {
+  initialApprovalId?:string;
+  onRemind:(approval:Approval)=>Promise<Approval>;
   approvals: Approval[];
   users: User[];
   currentUser: User;
@@ -21,11 +28,12 @@ interface ApprovalManagerProps {
   onDeleteApproval: (id: string) => void;
 }
 
-const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, currentUser, onAddApproval, onUpdateApproval, onDeleteApproval }) => {
+const ApprovalManager: React.FC<ApprovalManagerProps> = ({ initialApprovalId, onRemind, approvals, users, currentUser, onAddApproval, onUpdateApproval, onDeleteApproval }) => {
   // Tabs: My Request, Pending, Processed, Drafts, All
-  const [activeTab, setActiveTab] = useState<'my_requests' | 'pending_approval' | 'processed' | 'drafts' | 'all'>('my_requests');
+  const [activeTab, setActiveTab] = useState<'my_requests' | 'pending_approval' | 'processed' | 'drafts' | 'all'>('pending_approval');
   const [searchTerm, setSearchTerm] = useState('');
   
+  const [reminderInfo,setReminderInfo]=useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingApproval, setEditingApproval] = useState<Approval | null>(null);
   const [viewMode, setViewMode] = useState<'create' | 'edit' | 'view' | 'audit'>('view');
@@ -52,6 +60,9 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
   const [formStrategy, setFormStrategy] = useState<ApprovalStrategy>('SEQUENTIAL');
   const [selectedApproverIds, setSelectedApproverIds] = useState<string[]>([]);
   const [formAttachments, setFormAttachments] = useState<Attachment[]>([]);
+  const [preview, setPreview] = useState<Attachment | null>(null);
+  const [failedFile, setFailedFile] = useState<File | null>(null);
+  const uploadLock = useRef(false);
   const [isUploading, setIsUploading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [auditComment, setAuditComment] = useState('');
@@ -82,30 +93,9 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
   const myRequests = useMemo(() => visibleApprovals.filter(a => a.applicantId === currentUser.id && a.status !== 'Draft'), [visibleApprovals, currentUser.id]);
   const drafts = useMemo(() => visibleApprovals.filter(a => a.applicantId === currentUser.id && a.status === 'Draft'), [visibleApprovals, currentUser.id]);
   const processed = useMemo(() => visibleApprovals.filter(a => a.versions?.some(v => v.outcomes.some(o => o.approverId === currentUser.id))), [visibleApprovals, currentUser.id]);
-  const pending = useMemo(() => 
-    visibleApprovals.filter(a => {
-      if (a.status !== 'Pending') return false;
-      const outcomes = a.versions?.[0]?.outcomes || [];
-      const signedIds = outcomes.map(o => o.approverId);
-      // 检查是否轮到当前用户审批
-      if (a.strategy === 'SEQUENTIAL') {
-          const nextIdx = a.approverIds.findIndex(id => !signedIds.includes(id));
-          return a.approverIds[nextIdx] === currentUser.id;
-      }
-      return a.approverIds.includes(currentUser.id) && !signedIds.includes(currentUser.id);
-    })
-  , [visibleApprovals, currentUser.id]);
-
-  const getPendingApproverIds = (approval: Approval) => {
-    if (approval.status !== 'Pending') return [];
-    const outcomes = approval.versions?.[0]?.outcomes || [];
-    const signedIds = outcomes.map(o => o.approverId);
-    if (approval.strategy === 'SEQUENTIAL') {
-      const nextId = approval.approverIds.find(id => !signedIds.includes(id));
-      return nextId ? [nextId] : [];
-    }
-    return approval.approverIds.filter(id => !signedIds.includes(id));
-  };
+  const pending = useMemo(() => visibleApprovals.filter(a => pendingApprovalIds(a).includes(currentUser.id)),
+    [visibleApprovals, currentUser.id]);
+  const getPendingApproverIds = pendingApprovalIds;
 
   const getPendingApproverNames = (approval: Approval) => {
     const ids = getPendingApproverIds(approval);
@@ -126,12 +116,19 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
     else if (activeTab === 'processed') list = processed;
     else if (activeTab === 'drafts') list = drafts;
     else if (activeTab === 'all') list = visibleApprovals.filter(a => a.status !== 'Draft');
-    return list.filter(a => a.title.includes(searchTerm) || a.applicantName.includes(searchTerm)).sort((a,b) => b.updatedAt.localeCompare(a.updatedAt));
+    return list.filter(a => [a.title,a.applicantName,a.currentContent,a.approverNamesDisplay].join(' ').toLowerCase().includes(searchTerm.trim().toLowerCase())).sort((a,b) => {
+      // 优先处理当前环节被催办的申请，再处理等待最久的事项。
+      const time=(item:Approval)=>item.updatedAt || item.createdAt || '';
+      return activeTab==='pending_approval' ?
+        Number(!!b.lastReminder)-Number(!!a.lastReminder) || time(a).localeCompare(time(b)) :
+        time(b).localeCompare(time(a));
+    });
   }, [activeTab, myRequests, pending, processed, drafts, visibleApprovals, searchTerm]);
 
   // Actions
   const handleOpenCreate = () => {
-    setEditingApproval(null); setFormTitle(''); setFormType('Procurement'); setFormContent(''); setFormStrategy('SEQUENTIAL'); setSelectedApproverIds([]); setFormAttachments([]); setViewMode('create'); setIsModalOpen(true);
+    setReminderInfo('');
+    setEditingApproval(null); setFormTitle(''); setFormType('Procurement'); setFormContent(''); setFormStrategy('SEQUENTIAL'); setSelectedApproverIds([]); setFormAttachments([]); setViewMode('create'); setFailedFile(null); setPreview(null); setIsModalOpen(true);
   };
 
   const applyTemplate = (t: ApprovalTemplate) => {
@@ -139,17 +136,35 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
   };
 
   const handleOpenView = (app: Approval) => {
+    setReminderInfo('');
     setEditingApproval(app); setFormTitle(app.title); setFormType(app.type); setFormContent(app.currentContent); setFormStrategy(app.strategy); setSelectedApproverIds(app.approverIds); setFormAttachments(app.currentAttachments || []);
-    if (app.status === 'Draft' || app.status === 'Returned') setViewMode('edit');
+    if (app.applicantId === currentUser.id && (app.status === 'Draft' || app.status === 'Returned')) setViewMode('edit');
     else if (pending.some(p => p.id === app.id)) setViewMode('audit');
     else setViewMode('view');
-    setAuditComment(''); setIsModalOpen(true);
+    setAuditComment(''); setFailedFile(null); setPreview(null); setIsModalOpen(true);
   };
 
+  // 从首页直达本人可见的原单，轮询刷新后不会再次弹出已关闭的详情。
+  const openedId = useRef<string | undefined>(undefined);
+  React.useEffect(() => {
+    if (!initialApprovalId || openedId.current === initialApprovalId) return;
+    const target = visibleApprovals.find(a=>a.id===initialApprovalId);
+    if (target) {
+      openedId.current = target.id;
+      handleOpenView(target);
+    }
+  },[initialApprovalId,visibleApprovals]);
+
   const handleSave = async (asDraft: boolean) => {
-    if (!formTitle || selectedApproverIds.length === 0) return alert("标题及审批人必填");
+    if (uploadLock.current || isSaving || failedFile) return;
+    if (!asDraft) {
+      if (!formTitle.trim()) return alert('请填写事项简述');
+      const issue = validateReviewers({status:'Pending',approverIds:selectedApproverIds,applicantId:currentUser.id,strategy:formStrategy}, users);
+      if (issue) return alert(issue);
+      if (formAttachments.some(a => !getArchiveUrl(a.url))) return alert('请重新上传无效附件');
+    }
     const now = new Date().toISOString();
-    const data: Partial<Approval> = { title: formTitle, type: formType, currentContent: formContent, currentAttachments: formAttachments, strategy: formStrategy, approverIds: selectedApproverIds, approverNamesDisplay: users.filter(u => selectedApproverIds.includes(u.id)).map(u=>u.nickname).join(', '), status: asDraft ? 'Draft' : 'Pending', updatedAt: now };
+    const data: Partial<Approval> = { title: formTitle.trim() || "未命名草稿", type: formType, currentContent: formContent, currentAttachments: formAttachments, strategy: formStrategy, approverIds: selectedApproverIds, approverNamesDisplay: selectedApproverIds.map(id => users.find(u => u.id === id)?.nickname || '已离职').join(', '), status: asDraft ? 'Draft' : 'Pending', updatedAt: now };
     setIsSaving(true);
     let saved = false;
     if (editingApproval) {
@@ -167,8 +182,16 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
 
   const handleAuditAction = async (status: 'Approved' | 'Rejected' | 'Returned') => {
     if (!editingApproval) return;
-    if (!auditComment && status !== 'Approved') return alert("请填写签署意见");
+    if (isSaving || !pendingApprovalIds(editingApproval).includes(currentUser.id)) return;
+    const latest = approvals.find(a=>a.id===editingApproval.id);
+    if (!latest || !pendingApprovalIds(latest).includes(currentUser.id) ||
+        JSON.stringify(latest.versions)!==JSON.stringify(editingApproval.versions)) {
+      return alert('原申请有新进度，请保留意见并重新打开核对。');
+    }
+    if(status==='Approved' && !confirm('确认同意《'+editingApproval.title+'》第 '+(editingApproval.versions?.[0]?.version||1)+' 版？')) return;
+    if (!auditComment.trim() && status !== 'Approved') return alert("请填写签署意见");
     const now = new Date().toISOString();
+    if (status === 'Rejected' && !window.confirm('驳回会结束本次申请。仅需补充材料时请用退回。确定驳回？')) return;
     const outcome: ApprovalOutcome = { status, approverId: currentUser.id, approverName: currentUser.nickname, comment: auditComment || '同意', date: now };
     const updatedVer = (editingApproval.versions || []).map(version => ({
       ...version,
@@ -187,49 +210,85 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
         else nextStatus = approvedCount === editingApproval.approverIds.length ? 'Approved' : 'Pending';
     }
     setIsSaving(true);
-    const saved = await onUpdateApproval({ ...editingApproval, status: nextStatus, updatedAt: now, versions: updatedVer });
+    const saved = await onUpdateApproval({ ...latest, status: nextStatus, updatedAt: now, versions: updatedVer });
     setIsSaving(false);
     if (saved) setIsModalOpen(false);
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files?.[0]) {
-      setIsUploading(true);
-      try {
-          const fd = new FormData(); fd.append('file', e.target.files[0]);
-          const res = await apiFetch(`${API_URL}/upload`, { method: 'POST', body: fd });
-          const file = await res.json();
-          setFormAttachments(prev => [...prev, { id: Math.random().toString(36).substr(2, 9), name: e.target.files![0].name, url: file.url, uploadDate: new Date().toISOString(), type: 'FILE', size: 'N/A' }]);
-      } finally { setIsUploading(false); }
-    }
+  const upload = async (file: File) => {
+    if (uploadLock.current || isSaving) return;
+    uploadLock.current = true;
+    setIsUploading(true);
+    setFailedFile(null);
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 120000);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const res = await apiFetch(`${API_URL}/upload`, {method:'POST',body:fd,signal:controller.signal});
+      if (!res.ok) throw new Error('上传失败');
+      const result = await res.json();
+      if (!getArchiveUrl(result.url)) throw new Error('无效文件地址');
+      setFormAttachments(prev => [...prev, {id: Math.random().toString(36).slice(2), name:file.name, url:result.url,
+        uploadDate:new Date().toISOString(),type:'FILE',size:Math.ceil(file.size/1024)+' KB'}]);
+    } catch { setFailedFile(file); }
+    finally { window.clearTimeout(timeout); uploadLock.current = false; setIsUploading(false); }
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.currentTarget.files?.[0];
+    e.currentTarget.value = '';
+    if (file) void upload(file);
+  };
+  const isEditor = viewMode === 'create' || viewMode === 'edit';
+  const previewUrl = getArchiveUrl(preview?.url);
+  const extension = preview?.name.split('.').pop()?.toUpperCase() || '';
+  const closeForm = () => {
+    if (uploadLock.current || isSaving) return;
+    if ((isEditor || auditComment.trim()) && !window.confirm('关闭后将丢弃未保存的修改，确定关闭？')) return;
+    setIsModalOpen(false);
+  };
+
+  const remindedRecently = editingApproval?.lastReminder &&
+    Date.now()-Date.parse(editingApproval.lastReminder.at)<86400000;
+  const remind = async ()=>{
+    if (!editingApproval || isSaving || !confirm('提醒当前审核人 '+getPendingApproverNames(editingApproval)+'？本环节 24 小时内只能催办一次。')) return;
+    setIsSaving(true);
+    try {
+      setEditingApproval(await onRemind(editingApproval));
+      setReminderInfo('已在对方的待审列表标记催办。');
+    } catch(error) {
+      setReminderInfo(error instanceof Error?error.message:'催办失败，请刷新后重试。');
+    } finally {setIsSaving(false);}
   };
 
   const handleRemoveApproval = (e: React.MouseEvent, id: string) => {
     e.stopPropagation();
-    if (window.confirm("确定要删除这条申请记录吗？删除后将无法恢复。")) {
+    if (window.confirm("确定将这份草稿移入回收站？")) {
       onDeleteApproval(id);
     }
   };
 
   return (
-    <div className="max-w-7xl mx-auto h-full flex flex-col gap-6">
+    <div className="approval-center max-w-7xl mx-auto h-full flex flex-col gap-3 md:gap-5">
       {/* Header */}
       <div className="flex flex-col md:flex-row justify-between items-center gap-4 bg-white dark:bg-slate-800 p-6 rounded-3xl border border-slate-100 dark:border-slate-700 shadow-sm transition-all">
         <div className="flex items-center gap-4">
            <div className="p-3 bg-primary-600 rounded-2xl shadow-xl shadow-primary-500/20"><UserCheck className="w-8 h-8 text-white" /></div>
            <div>
               <h2 className="text-2xl font-black text-slate-800 dark:text-white tracking-tight">业务审批中心</h2>
-              <div className="flex items-center gap-2 mt-1 text-slate-400 text-sm font-medium">顺序按人逐级流转；并行/会签需全员同意；或签任一人同意即通过</div>
+              <div className="flex items-center gap-2 mt-1 text-slate-400 text-sm font-medium">待我审核只显示当前轮到你的申请</div>
            </div>
         </div>
         <button onClick={handleOpenCreate} className="bg-primary-600 text-white px-6 py-3 rounded-2xl hover:bg-primary-700 flex items-center gap-2 shadow-xl shadow-primary-500/30 active:scale-95 font-black uppercase text-xs tracking-widest"><Plus className="w-4 h-4" /> 发起新申请</button>
       </div>
 
+      <input type="search" className="w-full rounded-xl bg-white px-4 py-2 dark:bg-slate-800" placeholder="搜索事项、正文或经办人" value={searchTerm} onChange={e=>setSearchTerm(e.target.value)} />
       {/* Tabs Layout */}
-      <div className="bg-slate-100 dark:bg-slate-900/50 p-1.5 rounded-2xl flex items-center gap-1 self-start shadow-inner overflow-x-auto no-scrollbar transition-all">
+      <div className="bg-slate-100 dark:bg-slate-900/50 p-1.5 rounded-2xl flex items-center gap-1 self-start max-w-full shrink-0 shadow-inner overflow-x-auto no-scrollbar transition-all">
           {[
-              { id: 'my_requests', label: '我发起的', count: myRequests.length },
               { id: 'pending_approval', label: '待我审核', count: pending.length, pulse: pending.length > 0 },
+              { id: 'my_requests', label: '我发起的', count: myRequests.length },
               { id: 'processed', label: '我处理的', count: processed.length },
               { id: 'drafts', label: '草稿箱', count: drafts.length },
               { id: 'all', label: '全部记录', count: visibleApprovals.filter(a => a.status !== 'Draft').length, hide: !isAdmin }
@@ -240,7 +299,7 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
                 className={`px-6 py-2.5 rounded-xl text-xs font-black uppercase tracking-widest transition-all flex items-center gap-2 whitespace-nowrap ${activeTab === tab.id ? 'bg-white dark:bg-slate-700 text-primary-600 shadow-md transform scale-105' : 'text-slate-400 hover:text-slate-600'}`}
               >
                   {tab.label}
-                  {tab.count > 0 && <span className={`px-1.5 py-0.5 rounded-md text-[9px] ${activeTab === tab.id ? 'bg-primary-100 text-primary-600' : 'bg-slate-200 text-slate-400'} ${tab.pulse ? 'animate-bounce' : ''}`}>{tab.count}</span>}
+                  {tab.count > 0 && <span className={`px-1.5 py-0.5 rounded-md text-[9px] ${activeTab === tab.id ? 'bg-primary-100 text-primary-600' : 'bg-slate-200 text-slate-400'} ${tab.pulse ? 'text-primary-700' : ''}`}>{tab.count}</span>}
               </button>
           ))}
       </div>
@@ -256,16 +315,16 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
           </div>
           <div className="divide-y divide-slate-50 dark:divide-slate-700 overflow-y-auto flex-1 custom-scrollbar">
               {displayedList.length === 0 ? (
-                  <div className="h-full flex flex-col items-center justify-center opacity-10 py-20"><BookOpen className="w-16 h-16 mb-4" /><p className="font-black">暂无匹配申请项</p></div>
+                  <div className="h-full flex flex-col items-center justify-center text-slate-500 py-10"><BookOpen className="w-16 h-16 mb-4" /><p className="font-black">暂无匹配申请项</p></div>
               ) : (
                   displayedList.map(app => (
-                    <div key={app.id} onClick={() => handleOpenView(app)} className="grid grid-cols-1 md:grid-cols-12 gap-4 p-5 items-center hover:bg-primary-50/40 dark:hover:bg-primary-900/10 cursor-pointer transition-all border-l-4 border-transparent hover:border-primary-600 group">
+                    <div key={app.id} onClick={() => handleOpenView(app)} className="grid grid-cols-12 gap-2 md:gap-4 p-4 items-center hover:bg-primary-50/40 dark:hover:bg-primary-900/10 cursor-pointer transition-all border-l-4 border-transparent hover:border-primary-600 group">
                         <div className="col-span-3 md:col-span-2"><span className={`px-2.5 py-1 rounded-full text-[9px] font-black uppercase border tracking-tighter ${getStatusBadge(app.status)}`}>{app.status === 'Pending' ? '审核中' : app.status === 'Approved' ? '已核准' : app.status === 'Rejected' ? '已驳回' : app.status === 'Draft' ? '未提交' : '补充中'}</span></div>
-                        <div className="col-span-9 md:col-span-5">
-                            <h4 className="text-sm font-black text-slate-800 dark:text-white truncate group-hover:text-primary-600 transition-colors">{app.title}</h4>
+                        <div className="col-span-9 min-w-0 md:col-span-5">
+                            <h4 className="text-sm font-black text-slate-800 dark:text-white truncate group-hover:text-primary-600 transition-colors">{app.lastReminder && app.status==='Pending' && <span className="text-orange-600 mr-2">催办</span>}{app.title}</h4>
                             <p className="text-[10px] text-slate-400 mt-1 uppercase font-bold">{app.type === 'Procurement' ? '采购' : app.type === 'Engineering' ? '工程' : '业务'}</p>
                             {app.status === 'Pending' && (
-                              <p className="mt-2 text-[10px] font-black text-primary-600 dark:text-primary-300">当前: {getPendingApproverNames(app)} · 已停留 {getStayDays(app)} 天 · {getStrategyInfo(app.strategy).label}</p>
+                              <p className="mt-2 text-[10px] font-black text-primary-600 dark:text-primary-300">当前: {getPendingApproverNames(app)} · 已停留 {getStayDays(app)} 天 · {getStrategyInfo(app.strategy)?.label}</p>
                             )}
                         </div>
                         <div className="col-span-6 md:col-span-2">
@@ -274,7 +333,7 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
                         </div>
                         <div className="col-span-6 md:col-span-2 text-right"><span className="text-[10px] font-mono text-slate-400">{formatBeijingTime(app.updatedAt)}</span></div>
                         <div className="col-span-12 md:col-span-1 flex justify-end md:justify-center">
-                            {(isSuperAdmin || (app.status === 'Draft' && app.applicantId === currentUser.id)) ? (
+                            {((app.status === 'Draft' && app.applicantId === currentUser.id)) ? (
                                 <button 
                                   onClick={(e) => handleRemoveApproval(e, app.id)}
                                   className="p-2 text-slate-300 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/30 rounded-xl transition-all active:scale-90"
@@ -294,13 +353,14 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
 
       {/* Main Form/Detail Modal */}
       {isModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4 transition-all">
-             <div className="bg-white dark:bg-slate-800 w-full max-w-5xl rounded-[3rem] p-8 md:p-10 shadow-2xl animate-in zoom-in-95 max-h-[90vh] overflow-y-auto border border-white/20 custom-scrollbar flex flex-col lg:flex-row gap-10">
+          <div role="dialog" aria-modal="true" aria-label="审批单" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 md:p-4">
+             <div className="flex flex-col bg-white dark:bg-slate-800 w-full max-w-5xl md:rounded-3xl h-full md:h-auto md:max-h-[92dvh] overflow-hidden">
+               <div className="min-h-0 overflow-y-auto overscroll-contain p-4 md:p-7 flex flex-col lg:flex-row gap-5">
                 {/* Left: Form */}
-                <div className="flex-1 space-y-8 min-w-0">
+                <div className="lg:flex-1 space-y-5 min-w-0">
                     <div className="flex justify-between items-center border-b dark:border-slate-700 pb-6">
                         <h3 className="text-2xl font-black text-slate-800 dark:text-white">{viewMode === 'create' ? '新建业务申请' : '审批单详情'}</h3>
-                        <button onClick={() => setIsModalOpen(false)} className="p-2 hover:bg-slate-100 rounded-full text-slate-400"><XCircle className="w-7 h-7" /></button>
+                        <button aria-label="关闭审批单" disabled={isSaving || isUploading} onClick={closeForm} className="p-2 hover:bg-slate-100 rounded-full text-slate-400"><XCircle className="w-7 h-7" /></button>
                     </div>
 
                     {viewMode === 'create' && (
@@ -314,22 +374,47 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
                         </div>
                     )}
 
-                    <div className="grid grid-cols-2 gap-6">
-                        <div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 ml-1">申请类别</label><select disabled={viewMode === 'view' || viewMode === 'audit'} className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl p-4 bg-slate-50 dark:bg-slate-900 font-black text-sm outline-none focus:border-primary-500 transition-all" value={formType} onChange={e => setFormType(e.target.value as any)}><option value="Procurement">设备采购</option><option value="Expense">费用报销</option><option value="Leave">人事请假</option><option value="Engineering">工程现场变更</option><option value="Other">其他通用申请</option></select></div>
-                        <div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 ml-1">审批策略</label><select disabled={viewMode === 'view' || viewMode === 'audit'} className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl p-4 bg-slate-50 dark:bg-slate-900 font-black text-sm outline-none focus:border-primary-500 transition-all" value={formStrategy} onChange={e => setFormStrategy(e.target.value as any)}><option value="SEQUENTIAL">顺序审批 (层级递进)</option><option value="PARALLEL">并行审批 (同时通知，全员同意)</option><option value="JOINT">会签审批 (全员签署同意)</option><option value="OR_SIGN">或签审批 (任一同意)</option></select></div>
+                    {isEditor ? <>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 ml-1">申请类别</label><select disabled={!isEditor || formType==='Deletion'} className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl p-4 bg-slate-50 dark:bg-slate-900 font-black text-sm outline-none focus:border-primary-500 transition-all" value={formType} onChange={e => setFormType(e.target.value as any)}>{formType === "Deletion" && <option value="Deletion">删除申请</option>}<option value="Procurement">设备采购</option><option value="Expense">费用报销</option><option value="Leave">人事请假</option><option value="Engineering">工程现场变更</option><option value="Other">其他通用申请</option></select></div>
+                        <div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 ml-1">审批策略</label><select disabled={!isEditor || formType==='Deletion'} className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl p-4 bg-slate-50 dark:bg-slate-900 font-black text-sm outline-none focus:border-primary-500 transition-all" value={formStrategy} onChange={e => setFormStrategy(e.target.value as any)}><option value="SEQUENTIAL">顺序审批 (层级递进)</option><option value="PARALLEL">并行审批 (同时通知，全员同意)</option><option value="JOINT">会签审批 (全员签署同意)</option><option value="OR_SIGN">或签审批 (任一同意)</option></select></div>
                     </div>
-                    <div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 ml-1">事项简述 *</label><input disabled={viewMode === 'view' || viewMode === 'audit'} className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl px-6 py-4 bg-slate-50 dark:bg-slate-900 font-black text-sm outline-none focus:border-primary-500 transition-all shadow-inner" value={formTitle} onChange={e => setFormTitle(e.target.value)} placeholder="简单概括业务核心意向" /></div>
-                    <div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 ml-1">详情正文</label><textarea disabled={viewMode === 'view' || viewMode === 'audit'} className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl p-6 h-40 bg-slate-50 dark:bg-slate-900 font-medium text-sm outline-none focus:border-primary-500 transition-all shadow-inner resize-none leading-relaxed" value={formContent} onChange={e => setFormContent(e.target.value)} placeholder="详细说明申请缘由、预算或现场情况描述" /></div>
+                    <div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 ml-1">事项简述 *</label><input disabled={isSaving} className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl px-6 py-4 bg-slate-50 dark:bg-slate-900 font-black text-sm outline-none focus:border-primary-500 transition-all shadow-inner" value={formTitle} onChange={e => setFormTitle(e.target.value)} placeholder="简单概括业务核心意向" /></div>
+                    <div><label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1.5 ml-1">详情正文</label><textarea disabled={isSaving} className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl p-6 h-40 bg-slate-50 dark:bg-slate-900 font-medium text-sm outline-none focus:border-primary-500 transition-all shadow-inner resize-none leading-relaxed" value={formContent} onChange={e => setFormContent(e.target.value)} placeholder="详细说明申请缘由、预算或现场情况描述" /></div>
                     
+                    </> : editingApproval && <section className="space-y-3">
+                      <p className="text-sm text-primary-700 dark:text-primary-300">
+                        {{Procurement:'设备采购',Expense:'费用报销',Leave:'人事请假',Engineering:'工程现场变更',Deletion:'删除申请',Other:'其他申请'}[formType]}
+                        {' · '}{getStrategyInfo(formStrategy)?.label}审批 · 第 {editingApproval.versions?.[0]?.version || 1} 版
+                      </p>
+                      <h3 className="text-xl font-bold break-all">{formTitle}</h3>
+                      {editingApproval.status==='Pending' && <div className="flex flex-wrap gap-2 items-center text-sm">
+                        <span>当前审核人　{getPendingApproverNames(editingApproval)}</span>
+                        {editingApproval.applicantId===currentUser.id && eligibleApprover(currentUser) &&
+                          <button disabled={isSaving || !!remindedRecently} onClick={remind} className="rounded-xl bg-amber-100 text-amber-900 px-4 min-h-11">{remindedRecently?'24 小时内已提醒':'提醒审核人'}</button>}
+                        {editingApproval.lastReminder && <span className="text-orange-600">最近催办 {formatBeijingTime(editingApproval.lastReminder.at)}</span>}
+                        {reminderInfo && <p role="status">{reminderInfo}</p>}
+                      </div>}
+                      <p className="text-sm text-slate-600 dark:text-slate-300">{editingApproval.applicantName} · {editingApproval.department} · {formatBeijingTime(editingApproval.updatedAt||editingApproval.createdAt)}</p>
+                      <p className="rounded-xl bg-slate-50 p-4 dark:bg-slate-900 whitespace-pre-wrap break-words leading-7">{formContent || '未填写正文'}</p>
+                    </section>}
+
                     <div>
+                        {!isEditor && !formAttachments.length ? <p className="text-sm text-slate-500">本版未附证明材料</p> : <>
                         <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3 ml-1">证明材料 / 扫描件</label>
                         <div className="bg-slate-50 dark:bg-slate-900/50 rounded-[2rem] p-6 border border-slate-100 dark:border-slate-700 shadow-inner">
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                                {formAttachments.map(att => (<div key={att.id} className="flex items-center justify-between bg-white dark:bg-slate-800 p-3 rounded-xl border border-slate-200 shadow-sm group"><div className="flex items-center gap-3 overflow-hidden"><Paperclip className="w-4 h-4 text-primary-500" /><span className="text-xs font-bold truncate">{att.name}</span></div><button onClick={() => setFormAttachments(p => p.filter(x => x.id !== att.id))} className="text-red-400 hover:text-red-600 transition-opacity"><XCircle className="w-4 h-4" /></button></div>))}
-                                {(viewMode === 'create' || viewMode === 'edit') && (<button onClick={() => fileInputRef.current?.click()} className="py-4 border-2 border-dashed border-slate-200 dark:border-slate-700 rounded-xl flex items-center justify-center gap-2 text-slate-400 hover:border-primary-500 hover:text-primary-600 transition-all group">{isUploading ? <RotateCcw className="w-5 h-5 animate-spin" /> : <Upload className="w-5 h-5 transition-transform group-hover:scale-110" />}<span className="text-[10px] font-black uppercase">上传附件</span></button>)}
+                                {formAttachments.map(att => <div key={att.id} className="flex items-center justify-between gap-2 bg-white dark:bg-slate-800 p-2 rounded-xl">
+                                  <button className="min-w-0 break-all text-left text-primary-600" onClick={()=>setPreview(att)}>预览 · {att.name}</button>
+                                  {isEditor && <button aria-label={'移除'+att.name} disabled={isSaving} onClick={()=>setFormAttachments(p=>p.filter(x=>x.id!==att.id))}><XCircle /></button>}
+                                </div>)}
+                                {isEditor && (failedFile ? <div role="alert" className="break-all text-red-600">{failedFile.name} 上传失败
+                                  <button className="px-3" onClick={()=>void upload(failedFile)}>重试</button><button onClick={()=>setFailedFile(null)}>移除</button></div> :
+                                  <button disabled={isUploading || isSaving} onClick={()=>fileInputRef.current?.click()} className="rounded-xl border border-dashed p-3 font-bold text-primary-700">{isUploading?'上传中，请稍候':'上传附件'}</button>)}
                                 <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileUpload} />
                             </div>
                         </div>
+                    </>}
                     </div>
                 </div>
 
@@ -337,13 +422,17 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
                 <div className="w-full lg:w-96 space-y-8 transition-all">
                     <div className="bg-primary-50/80 dark:bg-primary-950/40 rounded-[2.5rem] p-8 border-2 border-primary-100 dark:border-primary-800 shadow-sm relative overflow-hidden transition-all">
                         <h4 className="text-[10px] font-black text-primary-600 dark:text-primary-400 uppercase tracking-[0.3em] mb-8 flex items-center gap-2"><Layers className="w-4 h-4" /> 审批链路成员</h4>
-                        <div className="space-y-4 max-h-[350px] overflow-y-auto custom-scrollbar pr-2 transition-all">
+                        {isEditor && <div className="mb-3 text-sm">
+                          <p>{formStrategy==='SEQUENTIAL'?'依次审批，点名字可取消选择':formStrategy==='OR_SIGN'?'首位同意即通过，首位驳回即结束':'所有人同意后通过'}</p>
+                          {selectedApproverIds.map((id,i)=><button key={id} disabled={formType==='Deletion'} className="mr-2 font-bold text-primary-700" onClick={()=>setSelectedApproverIds(prev=>prev.filter(x=>x!==id))}>{i+1}. {users.find(u=>u.id===id)?.nickname || '需移除失效成员'} ×</button>)}
+                        </div>}
+                        <div className="space-y-2 lg:max-h-[350px] lg:overflow-y-auto custom-scrollbar pr-2 transition-all">
                             {viewMode === 'create' || viewMode === 'edit' ? (
-                                users.filter(u => u.id !== currentUser.id).map(u => (
+                                users.filter(u => u.id !== currentUser.id && eligibleApprover(u)).map(u => (
                                     <label key={u.id} className="flex items-center gap-4 p-4 bg-white dark:bg-slate-800 rounded-2xl border-2 border-transparent hover:border-primary-500 transition-all cursor-pointer shadow-sm active:scale-95 group">
-                                        <input type="checkbox" checked={selectedApproverIds.includes(u.id)} onChange={e => e.target.checked ? setSelectedApproverIds([...selectedApproverIds, u.id]) : setSelectedApproverIds(selectedApproverIds.filter(id => id !== u.id))} className="w-5 h-5 rounded-lg text-primary-600 focus:ring-primary-500 border-slate-300 transition-all" />
+                                        <input type="checkbox" disabled={formType==="Deletion"} checked={selectedApproverIds.includes(u.id)} onChange={e => e.target.checked ? setSelectedApproverIds([...selectedApproverIds, u.id]) : setSelectedApproverIds(selectedApproverIds.filter(id => id !== u.id))} className="w-5 h-5 rounded-lg text-primary-600 focus:ring-primary-500 border-slate-300 transition-all" />
                                         <div className="flex items-center gap-3 flex-1 min-w-0">
-                                            <div className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-700 overflow-hidden"><img src={u.avatar} className="w-full h-full object-cover" /></div>
+                                            <div className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-700 overflow-hidden"><Avatar url={u.avatar} name={u.nickname}/></div>
                                             <div className="min-w-0"><p className="text-sm font-black text-slate-800 dark:text-white truncate">{u.nickname}</p><p className="text-[9px] text-slate-400 font-bold uppercase truncate">{u.department}</p></div>
                                         </div>
                                     </label>
@@ -389,34 +478,41 @@ const ApprovalManager: React.FC<ApprovalManagerProps> = ({ approvals, users, cur
                         </div>
                     )}
 
-                    {editingApproval && editingApproval.versions?.[0]?.outcomes.length > 0 && (
-                        <div className="space-y-4">
-                            <h4 className="text-[10px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-2"><History className="w-4 h-4" /> 审批意见追踪</h4>
-                            <div className="space-y-3">
-                                {editingApproval.versions[0].outcomes.map((o, i) => (
-                                    <div key={i} className="bg-slate-50 dark:bg-slate-900/50 p-5 rounded-2xl border border-slate-100 dark:border-slate-700 shadow-sm">
-                                        <div className="flex justify-between items-center mb-2"><span className="text-xs font-black text-slate-800 dark:text-slate-100">{o.approverName}</span><span className="text-[9px] font-mono text-slate-400">{formatBeijingTime(o.date)}</span></div>
-                                        <p className="text-xs text-slate-500 dark:text-slate-400 italic font-medium leading-relaxed">"{o.comment}"</p>
-                                    </div>
-                                ))}
-                            </div>
-                        </div>
+                    {editingApproval && (
+                      <section className="space-y-3">
+                        <h4 className="font-bold">版本与审批意见</h4>
+                        {editingApproval.versions?.map((v,i)=><details key={v.version} open={i===0} className="border rounded-xl p-3">
+                          <summary>第 {v.version} 版 · {formatBeijingTime(v.submittedAt)}</summary>
+                          {i>0 && <p className="whitespace-pre-wrap break-words my-2">{v.content}</p>}
+                          {i>0 && v.attachments?.map(a=><button key={a.id} className="text-primary-600 break-all" onClick={()=>setPreview(a)}>{a.name}</button>)}
+                          {v.outcomes?.map(o=><p key={o.approverId} className="mt-2 break-words">{o.approverName} · {o.status==='Approved'?'同意':o.status==='Returned'?'退回':'驳回'} · {formatBeijingTime(o.date)}<br/>{o.comment}</p>)}
+                        </details>)}
+                      </section>
                     )}
                 </div>
 
-                {/* Footer Buttons */}
-                <div className="fixed lg:absolute bottom-6 left-6 right-6 lg:left-10 lg:right-10 flex flex-col md:flex-row justify-end gap-4 border-t-2 border-slate-50 dark:border-slate-700 pt-6 bg-white dark:bg-slate-800 lg:bg-transparent">
+               </div>
+               {viewMode !== 'audit' && <div className="approval-footer flex shrink-0 justify-end gap-2 border-t p-3">
                     {(viewMode === 'create' || viewMode === 'edit') && (
                         <>
-                            <button disabled={isSaving} onClick={() => void handleSave(true)} className="px-8 py-4 text-primary-600 font-black uppercase tracking-widest text-[10px] hover:bg-primary-50 disabled:opacity-50 rounded-xl transition-all">暂存至草稿箱</button>
-                            <button disabled={isSaving} onClick={() => void handleSave(false)} className="px-14 py-4 bg-primary-600 text-white rounded-2xl shadow-2xl shadow-primary-500/30 font-black active:scale-95 disabled:opacity-50 uppercase tracking-widest text-[10px] flex items-center gap-3 hover:bg-primary-700"><Send className="w-5 h-5" /> {isSaving ? '正在保存' : '立即提交并推送'}</button>
+                            <button disabled={isSaving || isUploading || !!failedFile} onClick={() => void handleSave(true)} className="px-8 py-4 text-primary-600 font-black uppercase tracking-widest text-[10px] hover:bg-primary-50 disabled:opacity-50 rounded-xl transition-all">暂存至草稿箱</button>
+                            <button disabled={isSaving || isUploading || !!failedFile} onClick={() => void handleSave(false)} className="px-14 py-4 bg-primary-600 text-white rounded-2xl shadow-2xl shadow-primary-500/30 font-black active:scale-95 disabled:opacity-50 uppercase tracking-widest text-[10px] flex items-center gap-3 hover:bg-primary-700"><Send className="w-5 h-5" /> {isSaving ? '正在保存' : '立即提交并推送'}</button>
                         </>
                     )}
                     {viewMode === 'view' && (
-                        <button onClick={() => setIsModalOpen(false)} className="px-12 py-4 bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 rounded-2xl font-black uppercase tracking-widest text-[10px] active:scale-95 transition-all">关闭预览</button>
+                        <button aria-label="关闭审批单" disabled={isSaving || isUploading} onClick={closeForm} className="px-12 py-4 bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300 rounded-2xl font-black uppercase tracking-widest text-[10px] active:scale-95 transition-all">关闭预览</button>
                     )}
-                </div>
+                </div>}
              </div>
+             {preview && <div className="fixed inset-0 z-[60] flex flex-col bg-white dark:bg-slate-900 p-3">
+               <div className="flex justify-between gap-3 items-center"><button onClick={()=>setPreview(null)}>返回审批</button>
+                 {previewUrl && <a href={getArchiveUrl(preview.url,true)} download={preview.name}>下载原件</a>}</div>
+               <div className="min-h-0 flex-1 overflow-auto"><React.Suspense fallback={<p>正在读取附件…</p>}>
+                 {!previewUrl ? '附件地址不可用' : extension==='PDF' ? <Pdf src={previewUrl} title={preview.name}/> :
+                 ['DOCX','XLS','XLSX','CSV'].includes(extension) ? <Office url={previewUrl} fileType={extension}/> :
+                 ['PNG','JPG','JPEG','WEBP','GIF'].includes(extension) ? <img src={previewUrl} alt={preview.name} /> : '此格式请下载原件查看'}
+               </React.Suspense></div>
+             </div>}
           </div>
       )}
     </div>

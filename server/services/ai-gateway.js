@@ -118,10 +118,10 @@ async function finishUsage(
   );
 }
 
-async function writeEvent(res, event, data) {
-  if (res.destroyed) return;
+async function writeEvent(res, signal, event, data) {
+  if (res.destroyed || signal.aborted) return;
   if (!res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)) {
-    await once(res, 'drain');
+    await once(res, 'drain', { signal });
   }
 }
 
@@ -259,12 +259,12 @@ export function createAiGateway({
       await parseUpstreamStream(upstream.body, async chunk => {
         const delta = provider.extractDelta(chunk, providerState);
         if (delta.reasoning) {
-          await writeEvent(res, 'reasoning', {
+          await writeEvent(res, controller.signal, 'reasoning', {
             content: delta.reasoning
           });
         }
         if (delta.content) {
-          await writeEvent(res, 'token', { content: delta.content });
+          await writeEvent(res, controller.signal, 'token', { content: delta.content });
         }
         if (chunk.usage) {
           promptTokens = Number(chunk.usage.prompt_tokens) || 0;
@@ -277,7 +277,7 @@ export function createAiGateway({
         completionTokens,
         status: 'success'
       });
-      await writeEvent(res, 'done', {
+      await writeEvent(res, controller.signal, 'done', {
         usage: { promptTokens, completionTokens }
       });
       responseFinished = true;
@@ -309,7 +309,7 @@ export function createAiGateway({
               : 'AI provider request failed'
         });
       } else {
-        await writeEvent(res, 'error', {
+        await writeEvent(res, controller.signal, 'error', {
           error: timedOut
             ? 'AI request timed out'
             : 'AI provider request failed'

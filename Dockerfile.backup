@@ -4,6 +4,7 @@ RUN apk add --no-cache \
     bash \
     coreutils \
     findutils \
+    cmd:flock \
     gzip \
     mariadb-client \
     tar \
@@ -12,12 +13,15 @@ RUN apk add --no-cache \
 WORKDIR /app
 
 COPY scripts ./scripts
+COPY server/services/backup-policy.js ./server/services/backup-policy.js
+COPY server/services/backup-catalog.js ./server/services/backup-catalog.js
+COPY lib/backup-health.js ./lib/backup-health.js
 COPY server/services/backup.js ./server/services/backup.js
 COPY server/services/maintenance-jobs.js ./server/services/maintenance-jobs.js
 COPY scripts/maintenance-job-cli.js ./scripts/maintenance-job-cli.js
 
 # 备份容器同样映射为 NAS 专用 UID/GID。发布目录收紧权限后，
 # 显式保证运行脚本和只读源码可被该身份读取、执行。
-RUN chmod -R a=rX /app/scripts /app/server
+RUN chmod -R a=rX /app/scripts /app/server /app/lib
 
 CMD ["bash", "scripts/backup.sh"]

@@ -17,6 +17,7 @@ const schedulerUrl = new URL('scripts/backup-scheduler.sh', root);
 async function runScheduler({
   date,
   time,
+  interval = '0',
   marker = ''
 }) {
   const directory = await mkdtemp(path.join(tmpdir(), 'ierp-scheduler-'));
@@ -67,6 +68,7 @@ esac
       ...process.env,
       PATH: `${binDirectory}:${process.env.PATH}`,
       BACKUP_ROOT: backupRoot,
+      BACKUP_INTERVAL_HOURS: interval,
       BACKUP_SCHEDULER_RUN_ONCE: '1',
       BACKUP_SCHEDULE_MORNING: '06:30',
       BACKUP_SCHEDULE_EVENING: '18:30',
@@ -175,4 +177,41 @@ test('scheduler container is bounded and has no Docker socket', async () => {
     service.volumes.some(volume => String(volume).includes('docker.sock')),
     false
   );
+});
+
+test('三小时备份按北京时间分段，重启不重复执行', async () => {
+  const run = (time, marker) => runScheduler({ date:'2026-12-22', time, marker, interval:'3' });
+  const initial = await run('00:01');
+  assert.equal(initial.marker.trim(), '2026-12-22|every-3-1');
+  assert.equal((await run('02:59',initial.marker.trim())).backupLog, '');
+  assert.match((await run('03:00',initial.marker.trim())).backupLog, /^daily[|]/);
+});
+
+test('挂载策略支持自定义时刻，调度进程重启不重复执行，暂停后不再运行',async()=>{
+  const root = await mkdtemp(path.join(tmpdir(),'ierp-custom-plan-'));
+  const {mkdir,copyFile} = await import('node:fs/promises');
+  const {defaults} = await import('../../server/services/backup-policy.js');
+  const scripts = path.join(root,'scripts');
+  await mkdir(scripts);
+  await mkdir(path.join(root,'server/services'),{recursive:true});
+  for(const name of ['scripts/backup-scheduler.sh','scripts/backup-plan.mjs','server/services/backup-policy.js'])
+    await copyFile(new URL('../../'+name,import.meta.url),path.join(root,name));
+  await writeFile(path.join(root,'package.json'),'{"type":"module"}');
+  await writeFile(path.join(scripts,'backup.sh'),'echo run >> "$BACKUP_ROOT/jobs"');
+  const configure = async enabled=>writeFile(path.join(root,'backup-policy.json'),JSON.stringify({
+    revision:enabled?'first':'second',policy:{...defaults,enabled,mode:'times',times:['00:00','16:15']}
+  }));
+  const run = ()=>{
+    const result=spawnSync('bash',[path.join(scripts,'backup-scheduler.sh')],{encoding:'utf8',
+      env:{...process.env,BACKUP_ROOT:root,BACKUP_POLICY_DIR:root,BACKUP_SCHEDULER_RUN_ONCE:'1'}});
+    assert.equal(result.status,0,result.stderr);
+  };
+  await configure(true);
+  run();run();
+  assert.equal(await readFile(path.join(root,'jobs'),'utf8'),'run\n');
+  await writeFile(path.join(root,'.last-daily-backup-slot'),'');
+  await configure(false);
+  run();
+  assert.equal(await readFile(path.join(root,'jobs'),'utf8'),'run\n');
+  assert.equal(JSON.parse(await readFile(path.join(root,'.scheduler-state.json'),'utf8')).revision,'second');
 });

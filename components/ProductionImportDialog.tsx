@@ -74,7 +74,8 @@ export default function ProductionImportDialog({ tables, saving, feedback, onClo
               </select></label>
               <label>设备名称列 <select className="max-w-56 rounded border bg-white p-1 dark:bg-slate-900" value={chosenNameColumn}
                 onChange={event => updateOptions({ headerIndex: chosenHeaderRow, nameColumn: Number(event.target.value) })}>
-                {Array.from({ length: table.columnCount }, (_, column) => (
+                {Array.from({ length: table.columnCount }, (_, column) => column)
+                  .filter(column => !current.table.omittedColumns?.includes(column)).map(column => (
                   <option key={column} value={column}>第 {column + 1} 列 {table.rows[chosenHeaderRow]?.cells.find(cell => cell.column === column)?.text.slice(0, 20)}</option>
                 ))}
               </select></label>
@@ -103,9 +104,10 @@ export default function ProductionImportDialog({ tables, saving, feedback, onClo
               </>
             )} />
         </div>
+        {chosenDrafts.some(draft => draft.items.some(item => item.quantity === 0)) && <p className="px-5 py-2 text-sm text-amber-700">数量为零或未填的设备保留原行，按 0 计入汇总。</p>}
         {feedback && <p className="px-5 py-2 text-sm" role="status">{feedback}</p>}
         <div className="flex flex-wrap justify-end gap-2 border-t border-slate-200 px-5 py-4 dark:border-slate-700">
-          <button type="button" disabled={saving} onClick={onClose} className="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700">取消</button>
+          <button type="button" data-ierp-dismiss disabled={saving} onClick={onClose} className="rounded-lg border border-slate-300 px-4 py-2 text-sm dark:border-slate-700">取消</button>
           <button type="button" disabled={saving || !total} onClick={() => void onSave(chosenDrafts)}
             className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
             {saving ? '正在保存…' : '导入清单'}

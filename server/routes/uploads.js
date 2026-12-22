@@ -22,6 +22,7 @@ import {
   removeThumbnailsForFile
 } from '../media-thumbnails.js';
 import { filterReadableRecords } from '../policies.js';
+import { withTransaction } from '../services/recycle-bin.js';
 
 export const DEFAULT_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
 export const VIDEO_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -37,10 +38,7 @@ const FILE_REFERENCE_RESOURCES = [
   'settings',
   'approvals',
   'messages',
-  'channels',
-  'announcements',
-  'ai_messages',
-  'worklogs'
+  'ai_messages'
 ];
 
 const allowedTypes = new Map([
@@ -225,21 +223,42 @@ async function readJsonTable(pool, resource) {
   return rows.map(row => parseRecord(row.json_data));
 }
 
+// 只有业务模型内的附件字段可以授予读取权，说明文字和任意扩展字段不能授权。
+export function attachmentUrls(resource, record = {}) {
+  const attachments = list => Array.isArray(list) ? list.map(file => file?.url) : [];
+  let urls = [];
+  switch (resource) {
+    case 'projects': urls = (Array.isArray(record.nodes) ? record.nodes : []).flatMap(node => attachments(node?.attachments)); break;
+    case 'archives': case 'docs': urls = [record.url]; break;
+    case 'equipment': urls = [record.imageUrl]; break;
+    case 'users': urls = [record.avatar]; break;
+    case 'settings': urls = [record.logoUrl]; break;
+    case 'approvals':
+      urls = [...attachments(record.currentAttachments),
+        ...(Array.isArray(record.versions) ? record.versions : []).flatMap(version => attachments(version?.attachments))];
+      break;
+    case 'messages': case 'ai_messages': urls = attachments(record.attachments); break;
+  }
+  return new Set(urls.filter(url => typeof url === 'string' && url.startsWith('/api/uploads/')));
+}
+
 async function findUploadReferences(pool, url) {
   const matches = await Promise.all(FILE_REFERENCE_RESOURCES.map(async resource => {
     const [rows] = await pool.query(
       `SELECT json_data FROM \`${resource}\` WHERE JSON_SEARCH(json_data, 'one', ?) IS NOT NULL`,
       [url]
     );
-    return rows.map(row => ({ resource, record: parseRecord(row.json_data) }));
+    return rows.map(row => ({ resource, record: parseRecord(row.json_data) }))
+      .filter(({ record }) => attachmentUrls(resource, record).has(url));
   }));
   return matches.flat();
 }
 
-async function canReadUpload(pool, user, url) {
-  if (isAdministrator(user)) return true;
+async function canReadUpload(pool, user, url, forReference = false) {
+  const [owned] = await pool.query(`SELECT owner_id FROM upload_owners WHERE url = ?${forReference ? ' FOR UPDATE' : ''}`, [url]);
+  if (owned[0]?.owner_id === user.id) return true;
   const references = await findUploadReferences(pool, url);
-  if (references.length === 0) return false;
+  if (references.length === 0) return !forReference && isAdministrator(user) && !owned.length;
 
   const [users, projects, channels] = await Promise.all([
     readJsonTable(pool, 'users'),
@@ -250,6 +269,34 @@ async function canReadUpload(pool, user, url) {
   return references.some(({ resource, record }) =>
     filterReadableRecords(resource, user, [record], context).length === 1
   );
+}
+
+export function newAttachmentUrls(resource, record, previous = {}) {
+  const before = attachmentUrls(resource, previous);
+  return [...attachmentUrls(resource, record)].filter(url => !before.has(url)).sort();
+}
+
+export async function validateNewAttachments(connection, user, resource, record, previous = {}) {
+  for (const url of newAttachmentUrls(resource, record, previous)) {
+    if (!isStoredFileName(url.slice('/api/uploads/'.length)) || !await canReadUpload(connection, user, url, true)) {
+      throw Object.assign(new Error('没有引用该附件的权限'), { statusCode: 403 });
+    }
+  }
+}
+
+export async function verifyRestorableUploads(directory, resource, record, links = []) {
+  const urls = new Set([...attachmentUrls(resource, record || {}), ...links.map(link => link.file?.url)]);
+  for (const url of urls) {
+    if (typeof url !== 'string' || !url.startsWith('/api/uploads/')) continue;
+    const filename = url.slice('/api/uploads/'.length);
+    if (!isStoredFileName(filename) || !(await stat(path.join(directory, filename)).catch(() => null))?.isFile()) {
+      throw Object.assign(new Error('原附件缺失，请从备份恢复文件后再恢复记录'), { statusCode: 409 });
+    }
+  }
+}
+
+async function recordUploader(pool, user, filename) {
+  await pool.query('INSERT INTO upload_owners (url, owner_id) VALUES (?, ?)', ['/api/uploads/' + filename, user.id]);
 }
 
 async function getArchiveDownloadName(pool, user, archiveId, url, filename) {
@@ -384,11 +431,11 @@ export function createUploadsRouter({
     }
   });
 
-  router.post('/upload', requireAuth, (req, res) => {
+  router.post('/upload', requireAuth, (req, res, next) => {
     if (!canCreateUpload(req.authUser)) {
       return res.status(403).json({ error: 'Write access denied' });
     }
-    upload.single('file')(req, res, error => {
+    upload.single('file')(req, res, async error => {
       if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
         return res.status(413).json({ error: 'File exceeds upload limit' });
       }
@@ -399,6 +446,12 @@ export function createUploadsRouter({
       }
       if (!req.file) {
         return res.status(400).json({ error: 'No file uploaded' });
+      }
+      try {
+        await recordUploader(pool, req.authUser, req.file.filename);
+      } catch (error) {
+        await rm(req.file.path, { force: true }).catch(() => {});
+        return next(error);
       }
       return res.json({
         url: `/api/uploads/${req.file.filename}`,
@@ -603,6 +656,7 @@ export function createUploadsRouter({
       temporaryPath = '';
       uncommittedFinalPath = finalPath;
       const uploadPath = path.join(chunkDirectory, uploadId);
+      await recordUploader(pool, req.authUser, filename);
       const completedManifest = {
         ...manifest,
         completedFilename: filename,
@@ -632,6 +686,8 @@ export function createUploadsRouter({
       if (temporaryPath) await rm(temporaryPath, { force: true }).catch(() => undefined);
       if (uncommittedFinalPath) {
         await rm(uncommittedFinalPath, { force: true }).catch(() => undefined);
+        const url = '/api/uploads/' + path.basename(uncommittedFinalPath);
+        await pool.query('DELETE FROM upload_owners WHERE url = ?', [url]).catch(() => undefined);
       }
       return next(error);
     }
@@ -679,7 +735,7 @@ export function createUploadsRouter({
       }
       const thumbnailPath = await getOrCreateThumbnail(directory, filename, width);
       res.set({
-        'Cache-Control': 'private, max-age=31536000, immutable',
+        'Cache-Control': 'private, no-store',
         'Content-Disposition': `inline; filename="${path.basename(thumbnailPath)}"`,
         'Content-Type': 'image/webp',
         'X-Content-Type-Options': 'nosniff'
@@ -717,6 +773,7 @@ export function createUploadsRouter({
       return next(error);
     }
 
+    res.set('Cache-Control', 'private, no-store');
     res.set('X-Content-Type-Options', 'nosniff');
     const filePath = path.join(directory, filename);
     const handleFileError = error => {
@@ -767,14 +824,27 @@ export function createUploadsRouter({
     }
 
     try {
-      const references = await findUploadReferences(pool, `/api/uploads/${filename}`);
-      if (references.length > 0) {
-        return res.status(409).json({ error: 'File is already in use' });
-      }
-      await unlink(path.join(directory, filename));
-      await removeThumbnailsForFile(directory, filename);
+      const url = `/api/uploads/${filename}`;
+      const deleted = await withTransaction(pool, async connection => {
+        // 引用写入与暂存清理锁定同一条上传归属，避免检查通过后才出现引用。
+        const [owners] = await connection.query('SELECT owner_id FROM upload_owners WHERE url = ? FOR UPDATE', [url]);
+        if (owners[0]?.owner_id !== req.authUser.id) return false;
+        const references = await findUploadReferences(connection, url);
+        const [recycled] = await connection.query(
+          "SELECT json_data FROM `recycle_bin` WHERE JSON_SEARCH(json_data, 'one', ?) IS NOT NULL",
+          [url]
+        );
+        if (references.length || recycled.length) throw Object.assign(new Error('File is already in use'), { statusCode: 409 });
+        await unlink(path.join(directory, filename)).catch(error => {
+          if (error?.code !== 'ENOENT') throw error;
+        });
+        await connection.query('DELETE FROM upload_owners WHERE url = ?', [url]);
+        return true;
+      });
+      if (deleted) await removeThumbnailsForFile(directory, filename);
       return res.status(204).end();
     } catch (error) {
+      if (error?.statusCode === 409) return res.status(409).json({ error: error.message });
       if (error?.code === 'ENOENT') {
         await removeThumbnailsForFile(directory, filename).catch(() => undefined);
         return res.status(204).end();

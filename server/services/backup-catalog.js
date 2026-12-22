@@ -58,14 +58,15 @@ function parseMetadata(source, expected) {
   };
 }
 
-function isManifestStructurallyValid(source) {
-  const lines = source.trim().split('\n');
-  return (
-    lines.length > 0 &&
-    lines.every(line =>
-      /^[a-f0-9]{64}  (?:\.\/)?[A-Za-z0-9._-]+$/.test(line)
-    )
-  );
+// 路径和必需项同时核对，防止只校验一个文件的残缺清单被列为可恢复。
+export function parseManifest(source) {
+  const entries = new Map();
+  for(const line of source.replace(/\n$/, '').split('\n')) {
+    const match = /^([a-f0-9]{64})  (?:\.\/)?([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(line);
+    if(!match || entries.has(match[2]) || match[2] === 'manifest.sha256') return null;
+    entries.set(match[2],match[1]);
+  }
+  return REQUIRED_FILES.every(file=>file==='manifest.sha256'||entries.has(file)) ? entries : null;
 }
 
 async function isRegularFile(filePath) {
@@ -142,7 +143,7 @@ export function createBackupCatalog({ backupRoot }) {
             path.join(resolvedDirectory, 'manifest.sha256'),
             'utf8'
           );
-          if (!isManifestStructurallyValid(manifestSource)) {
+          if (!parseManifest(manifestSource)) {
             issues.push('invalid:manifest.sha256');
           }
         }

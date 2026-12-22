@@ -10,5 +10,5 @@ export function resolveProductionStatus(
 export function rowsToProductionUnits(
   rows: unknown[][],
   defaultStatus?: ProductionStatus,
-  options?: { defaultDate?: string; statusFromNotes?: boolean }
+  options?: { defaultDate?: string; statusFromNotes?: boolean; nameColumn?: number }
 ): ProductionUnit[];

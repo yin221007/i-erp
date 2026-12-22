@@ -168,6 +168,7 @@ const AICenter: React.FC<AICenterProps> = ({ currentUser, messages, onSendMessag
       !selectedModel
     ) return;
 
+    if (currentAttachments.length && !confirm('将向当前 AI 服务提交 '+currentAttachments.length+' 个附件的文件名和引用。请先确认有权分享，且不含敏感资料。')) return;
     const attachedToMessage = [...currentAttachments];
     const currentInput = input.trim() || '请根据上传文件引用提供分析建议。';
     

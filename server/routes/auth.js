@@ -1,3 +1,4 @@
+import { withTransaction } from '../services/recycle-bin.js';
 import express from 'express';
 import { verifyPassword } from '../auth/passwords.js';
 import { requireAuth } from '../auth/middleware.js';
@@ -45,11 +46,13 @@ function normalizeLastReadMap(value) {
       channelId.length === 0 ||
       channelId.length > 200 ||
       typeof timestamp !== 'string' ||
-      timestamp.length > 100
+      timestamp.length > 100 ||
+      !Number.isFinite(Date.parse(timestamp)) ||
+      ['__proto__','constructor','prototype'].includes(channelId)
     ) {
       return null;
     }
-    normalized[channelId] = timestamp;
+    normalized[channelId] = new Date(timestamp).toISOString();
   }
   return normalized;
 }
@@ -140,17 +143,22 @@ export function createAuthRouter({
         return res.status(400).json({ error: 'No supported profile fields' });
       }
 
-      const updatedUser = { ...req.authUser, ...updates };
-      const [result] = await pool.query(
-        `UPDATE users
-        SET json_data = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?`,
-        [JSON.stringify(updatedUser), req.authUser.id]
-      );
-      if (result.affectedRows !== 1) {
-        return res.status(404).json({ error: 'User not found' });
-      }
-
+      // 同一账号的多端回执按频道取较晚时间，防止旧设备覆盖新进度。
+      const updatedUser = await withTransaction(pool, async connection => {
+        const [rows] = await connection.query('SELECT json_data FROM users WHERE id = ? LIMIT 1 FOR UPDATE',[req.authUser.id]);
+        if (!rows.length) return null;
+        const current = parseUser(rows[0].json_data);
+        for (const [id,time] of Object.entries(updates.lastReadMap || {})) {
+          if (Date.parse(current.lastReadMap?.[id]) >= Date.parse(time)) delete updates.lastReadMap[id];
+        }
+        await connection.query(
+          'UPDATE users SET json_data = JSON_MERGE_PATCH(json_data, ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [JSON.stringify(updates), req.authUser.id]
+        );
+        const [saved] = await connection.query('SELECT json_data FROM users WHERE id = ? LIMIT 1',[req.authUser.id]);
+        return parseUser(saved[0].json_data);
+      });
+      if (!updatedUser) return res.status(404).json({error:'User not found'});
       req.authUser = updatedUser;
       return res.json({ user: toSafeUser(updatedUser) });
     } catch (error) {

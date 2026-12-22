@@ -13,6 +13,7 @@ const origin = 'https://erp.example.test';
 
 class UploadTestPool {
   constructor(logoUrl = '', { user, resources } = {}) {
+    this.owners = new Map();
     this.logoUrl = logoUrl;
     this.user = user || {
       id: 'u-1',
@@ -25,8 +26,30 @@ class UploadTestPool {
     this.resources = resources || {};
   }
 
+  async getConnection() {
+    return {
+      query: this.query.bind(this),
+      beginTransaction: async () => undefined,
+      commit: async () => undefined,
+      rollback: async () => undefined,
+      release: () => undefined
+    };
+  }
+
   async query(sql, parameters = []) {
     const normalized = sql.replace(/\s+/g, ' ').trim();
+    if (normalized.startsWith('SELECT owner_id FROM upload_owners')) {
+      const owner = this.owners.get(parameters[0]);
+      return [owner ? [{ owner_id: owner }] : [], []];
+    }
+    if (normalized.startsWith('INSERT INTO upload_owners')) {
+      this.owners.set(...parameters);
+      return [{ affectedRows: 1 }, []];
+    }
+    if (normalized.startsWith('DELETE FROM upload_owners')) {
+      this.owners.delete(parameters[0]);
+      return [{ affectedRows: 1 }, []];
+    }
     if (normalized.startsWith('SELECT json_data FROM settings WHERE id = ?')) {
       return [this.logoUrl ? [{
         json_data: JSON.stringify({ logoUrl: this.logoUrl })
@@ -407,7 +430,7 @@ test('protected image thumbnails are generated lazily, cached and cleaned up', a
     assert.match(first.headers['content-type'], /^image\/webp/);
     assert.equal(
       first.headers['cache-control'],
-      'private, max-age=31536000, immutable'
+      'private, no-store'
     );
     assert.equal(first.headers['x-content-type-options'], 'nosniff');
 
@@ -681,5 +704,18 @@ test('only the configured application logo is publicly readable', async () => {
       .expect(401);
   }, {
     logoUrl: `/api/uploads/${filename}`
+  });
+});
+
+test('record descriptions and private-channel attachments cannot grant unrelated viewers file access', async () => {
+  const filename = '1769674116178-400514668.pdf';
+  const url = '/api/uploads/' + filename;
+  await withUploadApp(async (app, directory) => {
+    await writeFile(path.join(directory, filename), 'fixture');
+    await request(app).get('/uploads/' + filename).set('Cookie', cookie).expect(404);
+  }, {
+    user: { id: 'finance', nickname: '财务', department: '财务部', permission: 'Read', role: 'User' },
+    resources: { docs: [{ id: 'd', description: url }], channels: [{ id: 'private', type: 'Private', participants: ['a', 'b'] }],
+      messages: [{ id: 'm', channelId: 'private', attachments: [{ url }] }] }
   });
 });

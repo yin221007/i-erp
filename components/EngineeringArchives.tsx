@@ -289,7 +289,7 @@ const EngineeringArchives: React.FC<EngineeringArchivesProps> = ({ archives, pro
            <h2 className="text-3xl font-black text-slate-900 dark:text-white transition-colors tracking-tight">工程档案检索</h2>
            <p className="text-slate-500 dark:text-slate-400 mt-1 font-medium transition-colors">全生命周期过程文件云端存储与多维检索库</p>
         </div>
-        <div className="flex items-center space-x-3 w-full md:w-auto">
+        <div className="erp-tools flex items-center space-x-3 w-full md:w-auto">
             <div className="relative flex-1 md:w-64">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
                 <input 

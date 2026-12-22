@@ -8,8 +8,8 @@ interface WorkLogManagerProps {
   logs: WorkLogEntry[];
   users: User[];
   currentUser: User;
-  onAddLog: (log: WorkLogEntry) => void;
-  onUpdateLog: (log: WorkLogEntry) => void;
+  onAddLog: (log: WorkLogEntry) => Promise<boolean>;
+  onUpdateLog: (log: WorkLogEntry) => Promise<boolean>;
   onDeleteLog: (id: string) => void;
 }
 
@@ -87,20 +87,26 @@ const WorkLogManager: React.FC<WorkLogManagerProps> = ({ logs, users, currentUse
     setIsModalOpen(true);
   };
 
-  const handleSave = () => {
-    if (!logContent) {
+  const [saving,setSaving]=useState(false);
+  const handleSave = async () => {
+    if (saving) return;
+    if (!logDate || !Number.isFinite(Number(logDuration)) || Number(logDuration)<0 || Number(logDuration)>24)
+      return alert('请核对日期与工时，单日工时不能超过24小时。');
+    if (!logContent.trim()) {
       alert("请填写具体工作内容");
       return;
     }
 
+    setSaving(true);
+    try {
     if (editingLog) {
-      onUpdateLog({
+      if (!await onUpdateLog({
         ...editingLog,
         date: logDate,
         content: logContent,
         duration: Number(logDuration),
         status: logStatus
-      });
+      })) return;
     } else {
       const newLog: WorkLogEntry = {
         id: Math.random().toString(36).substr(2, 9),
@@ -112,9 +118,10 @@ const WorkLogManager: React.FC<WorkLogManagerProps> = ({ logs, users, currentUse
         status: logStatus,
         createdAt: new Date().toISOString()
       };
-      onAddLog(newLog);
+      if (!await onAddLog(newLog)) return;
     }
     setIsModalOpen(false);
+    } finally { setSaving(false); }
   };
 
   const handleRemove = (log: WorkLogEntry) => {
@@ -343,7 +350,7 @@ const WorkLogManager: React.FC<WorkLogManagerProps> = ({ logs, users, currentUse
 
                   <div className="flex justify-end gap-3 mt-10 pt-6 border-t dark:border-slate-700 transition-all">
                       <button onClick={() => setIsModalOpen(false)} className="px-6 py-3 text-slate-400 font-black uppercase tracking-widest text-[10px] transition-colors hover:text-slate-600">取消</button>
-                      <button onClick={handleSave} className="px-10 py-3 bg-primary-600 text-white rounded-2xl hover:bg-primary-700 shadow-2xl shadow-primary-500/30 flex items-center gap-2 font-black transition-all active:scale-95 uppercase tracking-widest text-[10px]"><Save className="w-4 h-4" /> 确认保存</button>
+                      <button disabled={saving} onClick={handleSave} className="px-10 py-3 bg-primary-600 text-white rounded-2xl hover:bg-primary-700 shadow-2xl shadow-primary-500/30 flex items-center gap-2 font-black transition-all active:scale-95 uppercase tracking-widest text-[10px]"><Save className="w-4 h-4" /> 确认保存</button>
                   </div>
               </div>
           </div>

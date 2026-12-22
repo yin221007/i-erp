@@ -479,6 +479,26 @@ async function restoreAutoDeletedApprovalHistory(connection) {
   }
 }
 
+async function bindProjectManagers(connection) {
+  const [rows] = await connection.query('SELECT id, json_data FROM users ORDER BY id FOR UPDATE');
+  const byName = new Map();
+  for (const row of rows) {
+    const { nickname } = parseJson(row.json_data, 'users/' + row.id);
+    byName.set(nickname, byName.has(nickname) ? null : row.id);
+  }
+  // 无法唯一匹配的老工程保留负责人文字，由管理员重新指派。
+  for (const resource of ['projects', 'recycle_bin']) {
+    const [records] = await connection.query(`SELECT id, json_data FROM ${resource} ORDER BY id FOR UPDATE`);
+    for (const row of records) {
+      const record = parseJson(row.json_data, resource + '/' + row.id);
+      const project = resource === 'projects' ? record : record.resourceType === 'projects' && record.data;
+      if (!project || Object.hasOwn(project, 'managerId')) continue;
+      project.managerId = byName.get(project.manager) || null;
+      await connection.query(`UPDATE ${resource} SET json_data = ? WHERE id = ?`, [JSON.stringify(record), row.id]);
+    }
+  }
+}
+
 const MIGRATIONS = Object.freeze([
   {
     version: '001_create_security_tables',
@@ -549,6 +569,18 @@ const MIGRATIONS = Object.freeze([
     version: '014_add_persistent_auth_sessions',
     transactional: false,
     up: addPersistentAuthSessions
+  },
+  {
+    version: '015_bind_project_managers',
+    transactional: true,
+    up: bindProjectManagers
+  },
+  {
+    version: '016_upload_owners',
+    transactional: false,
+    up: connection => connection.query(
+      'CREATE TABLE IF NOT EXISTS upload_owners (url VARCHAR(255) PRIMARY KEY, owner_id VARCHAR(255) NOT NULL) ENGINE=InnoDB'
+    )
   }
 ]);
 

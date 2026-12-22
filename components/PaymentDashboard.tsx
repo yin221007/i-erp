@@ -1,10 +1,41 @@
+import ReceiptLedger from './ReceiptLedger';
+import { getArchiveUrl } from '../lib/archive-url';
 
 import React, { useEffect, useState, useMemo, useRef } from 'react';
-import { PaymentRecord, Project, User, Client, ArchiveItem } from '../types';
+import { PaymentRecord, Project, User, Client, ArchiveItem, ArchiveCategory } from '../types';
 import { Search, Plus, Edit2, Trash2, Save, X, Calculator, AlertTriangle, ShieldCheck, Download, Upload, JapaneseYen, Wallet, FileCheck } from 'lucide-react';
-import { getInvoiceArchives as findInvoiceArchives, resolvePaymentProject } from '../lib/payment-archives.js';
+import { getPaymentArchives, isInvoiceArchive, resolvePaymentProject } from '../lib/payment-archives.js';
+import { API_URL } from '../lib/api';
 
 const PdfPreview = React.lazy(() => import('./PdfPreview'));
+const ArchiveOfficePreview = React.lazy(() => import('./ArchiveOfficePreview'));
+const textOrEmpty = (value: unknown) => typeof value === 'string' ? value : '';
+
+const archiveCategories: Record<ArchiveCategory, string> = {
+  Audit: '审定单',
+  Settlement: '结算单',
+  Contract: '合同',
+  Invoice: '发票',
+  AuditMaterial: '审计资料',
+  Acceptance: '验收资料',
+  SignOff: '设备签收',
+  ContactForm: '联系单 / 变更',
+  Inspection: '报验资料',
+  List: '设备清单',
+  Drawing: '设计图纸',
+  WinningNotice: '中标通知书',
+  Training: '培训记录',
+  Media: '工程影像',
+  Other: '其他资料'
+};
+
+const getArchiveCategory = (archive: ArchiveItem): ArchiveCategory => {
+  if (archive.category !== 'Other' && Object.prototype.hasOwnProperty.call(archiveCategories, archive.category)) return archive.category;
+  if (/审定|审结/.test(archive.title)) return 'Audit';
+  if (/结算|决算/.test(archive.title)) return 'Settlement';
+  if (/合同|协议/.test(archive.title)) return 'Contract';
+  return isInvoiceArchive(archive) ? 'Invoice' : 'Other';
+};
 
 interface PaymentDashboardProps {
   payments: PaymentRecord[];
@@ -12,8 +43,9 @@ interface PaymentDashboardProps {
   users: User[];
   clients: Client[];
   archives: ArchiveItem[];
-  onAddPayment: (payment: PaymentRecord) => void;
-  onUpdatePayment: (payment: PaymentRecord) => void;
+  onAddPayment: (payment: PaymentRecord) => Promise<boolean>;
+  onReceipt:(id:string,input:object)=>Promise<void>;
+  onUpdatePayment: (payment: PaymentRecord) => Promise<boolean>;
   onDeletePayment: (id: string) => void;
   currentUser: User;
   focusTarget?: { paymentId?: string; projectId?: string } | null;
@@ -26,7 +58,7 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
   clients, 
   archives,
   onAddPayment, 
-  onUpdatePayment, 
+  onUpdatePayment,onReceipt,
   onDeletePayment, 
   currentUser,
   focusTarget
@@ -34,10 +66,14 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<PaymentRecord | null>(null);
-  const [selectedPayment, setSelectedPayment] = useState<PaymentRecord | null>(null);
-  const [invoicePreviewItem, setInvoicePreviewItem] = useState<ArchiveItem | null>(null);
+  const [selectedId,setSelectedId] = useState<string>();
+  const selectedPayment=payments.find(p=>p.id===selectedId);
+  const setSelectedPayment=(payment:PaymentRecord|null)=>setSelectedId(payment?.id);
+  const [isSavingPayment, setIsSavingPayment] = useState(false);
+  const [previewItem, setPreviewItem] = useState<ArchiveItem | null>(null);
   
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const projectArchivesRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!focusTarget) return;
@@ -45,7 +81,8 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
     const focusedProject = focusTarget.projectId ? projects.find(project => project.id === focusTarget.projectId) : null;
     const keyword = focusedPayment?.projectName || focusedProject?.name || '';
     if (keyword) setSearchTerm(keyword);
-  }, [focusTarget, payments, projects]);
+    if (focusedPayment) setSelectedId(focusedPayment.id);
+  }, [focusTarget]);
 
   // Form State
   const [formData, setFormData] = useState({
@@ -64,37 +101,32 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
     warrantyPeriod: ''
   });
 
-  const visiblePayments = useMemo(() => {
-      if (currentUser.role === 'Admin') return payments;
-      return payments.filter(p => 
-          p.managerName === currentUser.nickname || 
-          p.creatorId === currentUser.id
-      );
-  }, [payments, currentUser]);
-
-  const filteredPayments = visiblePayments.filter(p => 
-    p.projectName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    p.managerName.toLowerCase().includes(searchTerm.toLowerCase())
+  const filteredPayments = payments.filter(payment =>
+    [payment.projectName, payment.managerName].some(value =>
+      typeof value === 'string' && value.toLowerCase().includes(searchTerm.toLowerCase()))
   );
 
-  const canAdd = currentUser.role === 'Admin' || 
-                 currentUser.permission === 'ReadWrite' || 
-                 ['财务部', '工程部', '销售部', '总经办'].includes(currentUser.department);
+  const canAdd = currentUser.role === 'Admin' || currentUser.isDefaultAdmin === true ||
+    (currentUser.permission === 'ReadWrite' && ['财务部', '工程部', '销售部', '总经办'].includes(currentUser.department));
 
   const canDelete = currentUser.role === 'Admin';
+  const canEditPayment = (item: PaymentRecord) => item.canEdit ?? (canAdd &&
+    (canDelete || currentUser.isDefaultAdmin || item.managerName === currentUser.nickname || item.creatorId === currentUser.id));
 
   const formatCurrency = (amount: number) => {
     if (isNaN(amount)) return '¥0.00';
     return new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' }).format(amount);
   };
 
-  const getArchiveDownloadUrl = (url?: string) => url ? `${url}${url.includes('?') ? '&' : '?'}download=1` : '#';
-
   const getPaymentProject = (payment: PaymentRecord) =>
     resolvePaymentProject(payment, projects);
 
+  const paymentArchives = useMemo(() => new Map(payments.map(payment => [
+    payment.id, getPaymentArchives(payment, projects, archives)
+  ])), [payments, projects, archives]);
+
   const getInvoiceArchives = (payment: PaymentRecord) =>
-    findInvoiceArchives(payment, projects, archives);
+    (paymentArchives.get(payment.id) || []).filter(archive => getArchiveCategory(archive) === 'Invoice');
 
   const openInvoicePreview = (payment: PaymentRecord) => {
     const archive = getInvoiceArchives(payment)[0];
@@ -102,7 +134,7 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
       alert('未找到该工程关联的财务发票档案。请确认工程档案中的资料类别为“财务发票”，并已关联到同一个工程项目。');
       return;
     }
-    setInvoicePreviewItem(archive);
+    setPreviewItem(archive);
   };
 
   const calculateRemaining = (payment: PaymentRecord) => {
@@ -184,18 +216,18 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
     setEditingItem(item);
     setFormData({
         projectId: item.projectId || '',
-        projectName: item.projectName,
-        managerName: item.managerName,
-        clientContactName: item.clientContactName,
-        contractAmount: item.contractAmount.toString(),
-        variationAmount: item.variationAmount.toString(),
-        submissionAmount: item.submissionAmount.toString(),
-        auditedAmount: item.auditedAmount.toString(),
-        paymentTerms: item.paymentTerms,
-        receivedAmount: item.receivedAmount.toString(),
-        finalPaymentDueDate: item.finalPaymentDueDate,
-        invoicedAmount: item.invoicedAmount.toString(),
-        warrantyPeriod: item.warrantyPeriod || ''
+        projectName: textOrEmpty(item.projectName),
+        managerName: textOrEmpty(item.managerName),
+        clientContactName: textOrEmpty(item.clientContactName),
+        contractAmount: String(item.contractAmount ?? ''),
+        variationAmount: String(item.variationAmount ?? ''),
+        submissionAmount: String(item.submissionAmount ?? ''),
+        auditedAmount: String(item.auditedAmount ?? ''),
+        paymentTerms: textOrEmpty(item.paymentTerms),
+        receivedAmount: String(item.receivedAmount ?? ''),
+        finalPaymentDueDate: textOrEmpty(item.finalPaymentDueDate),
+        invoicedAmount: String(item.invoicedAmount ?? ''),
+        warrantyPeriod: textOrEmpty(item.warrantyPeriod)
     });
     setIsModalOpen(true);
   };
@@ -214,14 +246,16 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
     }
   };
 
-  const handleSave = () => {
-    if (!formData.projectName) {
+  const handleSave = async () => {
+    if (isSavingPayment) return;
+    if (!formData.projectName.trim()) {
         alert("请输入或选择工程名称");
         return;
     }
 
     const record: PaymentRecord = {
         id: editingItem ? editingItem.id : Math.random().toString(36).substr(2, 9),
+        revision: editingItem?.revision,
         projectId: formData.projectId,
         projectName: formData.projectName || '',
         managerName: formData.managerName || '',
@@ -239,12 +273,13 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
         createdAt: editingItem ? editingItem.createdAt : new Date().toISOString()
     };
 
-    if (editingItem) {
-        onUpdatePayment(record);
-    } else {
-        onAddPayment(record);
+    setIsSavingPayment(true);
+    try {
+      const saved = await (editingItem ? onUpdatePayment(record) : onAddPayment(record));
+      if (saved) setIsModalOpen(false);
+    } finally {
+      setIsSavingPayment(false);
     }
-    setIsModalOpen(false);
   };
 
   const handleRemove = (item: PaymentRecord) => {
@@ -308,16 +343,20 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
       const file = e.target.files?.[0];
       if (!file) return;
       const reader = new FileReader();
-      reader.onload = (evt) => {
+      reader.onerror = () => {
+          alert('读取 CSV 失败，请重新选择文件。');
+          if (fileInputRef.current) fileInputRef.current.value = '';
+      };
+      reader.onload = async (evt) => {
           const text = evt.target?.result as string;
-          if (!text) return;
           try {
               const lines = text.split(/\r\n|\n/);
               let successCount = 0;
-              const parseMoney = (val: string) => {
+              const failedRows: number[] = [];
+              const parseMoney = (val?: string) => {
                   if (!val) return 0;
                   const clean = val.replace(/["¥$￥,]/g, '').trim();
-                  return parseFloat(clean) || 0;
+                  return Number(clean);
               };
               for (let i = 1; i < lines.length; i++) {
                   const line = lines[i].trim();
@@ -338,7 +377,13 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
                       const warrantyPeriod = parts[11]?.replace(/^"|"$/g, '').trim() || '';
                       const rawDueDate = parts[12]?.replace(/^"|"$/g, '').trim() || '';
                       const finalPaymentDueDate = normalizeDate(rawDueDate);
-                      const existingProject = projects.find(p => p.name === projectName);
+                      const matchingProjects = projects.filter(p => p.name === projectName);
+                      const amounts = [contractAmount, variationAmount, submissionAmount, auditedAmount, receivedAmount, invoicedAmount];
+                      if (!amounts.every(Number.isFinite) || (rawDueDate && !finalPaymentDueDate) || matchingProjects.length > 1) {
+                          failedRows.push(i + 1);
+                          continue;
+                      }
+                      const [existingProject] = matchingProjects;
                       const record: PaymentRecord = { 
                           id: Math.random().toString(36).substr(2, 9), 
                           projectId: existingProject ? existingProject.id : '', 
@@ -349,13 +394,16 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
                           creatorId: currentUser.id,
                           createdAt: new Date().toISOString()
                       };
-                      onAddPayment(record);
-                      successCount++;
+                      if (await onAddPayment(record)) successCount++;
+                      else failedRows.push(i + 1);
                   }
               }
-              alert(`导入完成：已同步 ${successCount} 条数据`);
-          } catch (err) { alert("导入失败：请核对 CSV 文件格式"); }
-          if(fileInputRef.current) fileInputRef.current.value = '';
+              const failures = failedRows.length
+                  ? `，${failedRows.length} 条未导入（行号 ${failedRows.slice(0, 20).join('、')}${failedRows.length > 20 ? '等' : ''}）`
+                  : '';
+              alert(`已导入 ${successCount} 条${failures}。`);
+          } catch { alert('导入中断，请核对已保存的记录后重试。'); }
+          finally { if (fileInputRef.current) fileInputRef.current.value = ''; }
       };
       reader.readAsText(file);
   };
@@ -382,7 +430,7 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
            <p className="text-slate-500 dark:text-slate-400 font-bold ml-12">按工程查看合同额、已回款、尾款和到期风险，满额回款项目高亮显示</p>
         </div>
         
-        <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto">
+        <div className="erp-tools flex flex-wrap items-center gap-3 w-full lg:w-auto">
            <div className="relative flex-1 md:w-80">
                 <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 w-5 h-5" />
                 <input 
@@ -426,7 +474,7 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
       </div>
 
       {/* 增强型统计卡片 */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6 mb-10 transition-all">
+      <div className="payment-metrics grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6 mb-10 transition-all">
           {[
               { label: '合同总额', value: filteredPayments.reduce((acc, curr) => acc + (curr.contractAmount || 0), 0), color: 'border-slate-600', hover: 'hover:bg-slate-50 hover:border-slate-300 dark:hover:bg-slate-700/70', icon: JapaneseYen, trend: '合同原价累计' },
               { label: '已回款', value: filteredPayments.reduce((acc, curr) => acc + (curr.receivedAmount || 0), 0), color: 'border-emerald-500', hover: 'hover:bg-emerald-50 hover:border-emerald-300 dark:hover:bg-emerald-950/40', icon: Wallet, trend: '实到资金' },
@@ -461,9 +509,9 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
               const remaining = calculateRemaining(item);
               const progress = calculateProgress(item);
               const displayAmount = item.auditedAmount > 0 ? item.auditedAmount : (item.contractAmount + item.variationAmount);
-              const isOverdue = item.finalPaymentDueDate && new Date(item.finalPaymentDueDate) < new Date() && remaining > 0;
+              const isOverdue = getPaymentGroup(item).key === 'overdue';
               const isDueSoon = item.finalPaymentDueDate && new Date(item.finalPaymentDueDate) < new Date(new Date().getTime() + 15 * 86400000) && new Date(item.finalPaymentDueDate) >= new Date() && remaining > 0;
-              const canEditItem = currentUser.role === 'Admin' || item.managerName === currentUser.nickname || item.creatorId === currentUser.id;
+              const canEditItem = canEditPayment(item);
               const isPaidOff = remaining <= 0 && progress >= 100;
               const isFocused = focusTarget?.paymentId === item.id || Boolean(focusTarget?.projectId && item.projectId === focusTarget.projectId);
               const invoiceArchives = getInvoiceArchives(item);
@@ -597,13 +645,21 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
           ? selectedPayment.auditedAmount
           : selectedPayment.contractAmount + selectedPayment.variationAmount;
         const invoiceArchives = getInvoiceArchives(selectedPayment);
+        const relatedArchives = paymentArchives.get(selectedPayment.id) || [];
+        const byCategory = new Map<ArchiveCategory, ArchiveItem[]>();
+        for (const archive of relatedArchives) {
+          const category = getArchiveCategory(archive);
+          const group = byCategory.get(category);
+          if (group) group.push(archive);
+          else byCategory.set(category, [archive]);
+        }
         const group = getPaymentGroup(selectedPayment);
         const project = getPaymentProject(selectedPayment);
         const invoiceGap = Math.max((selectedPayment.invoicedAmount || 0) - (selectedPayment.receivedAmount || 0), 0);
 
         return (
-          <div className="fixed inset-0 z-[58] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-md">
-            <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-[2.5rem] bg-white shadow-2xl dark:bg-slate-800">
+          <div className="fixed inset-0 z-[58] flex items-center justify-center bg-slate-950/70 md:p-4 backdrop-blur-md">
+            <div className="flex h-[100dvh] md:h-auto md:max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden md:rounded-[2.5rem] bg-white shadow-2xl dark:bg-slate-800">
               <div className="flex items-start justify-between gap-4 border-b border-slate-200 bg-slate-50 px-6 py-5 dark:border-slate-700 dark:bg-slate-900">
                 <div className="min-w-0">
                   <p className="text-[10px] font-black tracking-[0.24em] text-primary-600">工程回款详情</p>
@@ -657,6 +713,7 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
                       <p>工程编号：{project?.code || '未找到关联工程'}</p>
                       <p>工程名称：{project?.name || selectedPayment.projectName}</p>
                       <p>客户单位：{project?.clientName || '-'}</p>
+                      {relatedArchives.length > 0 && <button type="button" onClick={() => projectArchivesRef.current?.focus()} className="font-black text-primary-700 hover:underline dark:text-primary-300">查看工程资料（{relatedArchives.length}）</button>}
                     </div>
                   </div>
                 </div>
@@ -666,35 +723,50 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
                   <p className="mt-3 rounded-2xl bg-slate-50 p-4 text-sm font-bold leading-7 text-slate-700 dark:bg-slate-950 dark:text-slate-200">{selectedPayment.paymentTerms || '未录入支付条款'}</p>
                 </div>
 
-                <div className="mt-5 rounded-3xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900">
+                <ReceiptLedger key={selectedPayment.id} payment={selectedPayment} save={onReceipt} editable={canEditPayment(selectedPayment)}/>
+                <div ref={projectArchivesRef} tabIndex={-1} aria-labelledby="payment-archives-heading" className="mt-5 rounded-3xl border border-slate-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900">
                   <div className="mb-4 flex items-center justify-between">
-                    <h4 className="text-sm font-black text-slate-900 dark:text-white">关联发票档案</h4>
-                    <span className="rounded-full bg-slate-100 px-3 py-1 text-[10px] font-black text-slate-500 dark:bg-slate-800">{invoiceArchives.length} 份</span>
+                    <h4 id="payment-archives-heading" className="text-sm font-black text-slate-900 dark:text-white">工程资料</h4>
+                    <span className="rounded-full bg-slate-100 px-3 py-1 text-[10px] font-black text-slate-500 dark:bg-slate-800">{relatedArchives.length} 份</span>
                   </div>
-                  {invoiceArchives.length > 0 ? (
-                    <div className="space-y-2">
-                      {invoiceArchives.map(archive => (
-                        <div key={archive.id} className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-950">
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-black text-slate-900 dark:text-white">{archive.title}</p>
-                            <p className="mt-1 text-[10px] font-bold text-slate-500">{archive.projectName} · {archive.fileType} · {archive.uploadDate?.split('T')[0] || '-'}</p>
-                          </div>
-                          <div className="flex shrink-0 gap-2">
-                            <button onClick={() => setInvoicePreviewItem(archive)} className="rounded-xl bg-primary-600 px-4 py-2 text-[10px] font-black text-white hover:bg-primary-700">预览</button>
-                            <a href={getArchiveDownloadUrl(archive.url)} download className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-[10px] font-black text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">下载</a>
-                          </div>
-                        </div>
-                      ))}
+                  {relatedArchives.length > 0 ? (
+                    <div className="space-y-4">
+                      {(Object.entries(archiveCategories) as [ArchiveCategory, string][]).map(([category, label]) => {
+                        const items = byCategory.get(category);
+                        if (!items?.length) return null;
+                        return (
+                          <section key={category} className="space-y-2">
+                            <h5 className="text-xs font-black text-slate-600 dark:text-slate-300">{label} · {items.length} 份</h5>
+                            {items.map(archive => {
+                              const downloadUrl = getArchiveUrl(archive.url, true);
+                              return (
+                                <div key={archive.id} className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-950 sm:flex-nowrap">
+                                  <div className="min-w-0 flex-1">
+                                    <p className="break-words text-sm font-black text-slate-900 dark:text-white">{textOrEmpty(archive.title) || '未命名资料'}</p>
+                                    <p className="mt-1 text-[10px] font-bold text-slate-500">{textOrEmpty(archive.fileType)} · {textOrEmpty(archive.uploadDate).split('T')[0] || '-'}</p>
+                                  </div>
+                                  {downloadUrl ? (
+                                    <div className="flex shrink-0 gap-2">
+                                      <button type="button" onClick={() => setPreviewItem(archive)} aria-label={`预览 ${archive.title}`} className="rounded-xl bg-primary-600 px-4 py-2 text-xs font-black text-white hover:bg-primary-700">预览</button>
+                                      <a href={downloadUrl} download aria-label={`下载 ${archive.title}`} className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-black text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">下载</a>
+                                    </div>
+                                  ) : <span className="text-xs text-slate-500">文件不可用</span>}
+                                </div>
+                              );
+                            })}
+                          </section>
+                        );
+                      })}
                     </div>
                   ) : (
-                    <div className="rounded-2xl border border-dashed border-orange-200 bg-orange-50 p-4 text-sm font-bold text-orange-700 dark:border-orange-900 dark:bg-orange-950/20 dark:text-orange-300">
-                      没有匹配到发票档案。请在工程档案中把发票资料类别设为“财务发票”，并关联到该工程项目。
+                    <div className="rounded-2xl border border-dashed border-slate-200 p-4 text-sm text-slate-500 dark:border-slate-700">
+                      {project || selectedPayment.projectId ? '当前工程暂无可查看的资料。' : '该回款记录尚未关联工程，请在编辑回款时选择对应工程。'}
                     </div>
                   )}
                 </div>
 
                 <div className="mt-6 flex justify-end gap-3">
-                  {canAdd && (currentUser.role === 'Admin' || selectedPayment.managerName === currentUser.nickname || selectedPayment.creatorId === currentUser.id) && (
+                  {canEditPayment(selectedPayment) && (
                     <button onClick={() => { handleOpenEdit(selectedPayment); setSelectedPayment(null); }} className="rounded-2xl border border-slate-200 bg-white px-5 py-3 text-xs font-black text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
                       编辑回款
                     </button>
@@ -707,36 +779,44 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
         );
       })()}
 
-      {invoicePreviewItem && (
+      {previewItem && (() => {
+        const url = getArchiveUrl(previewItem.url);
+        const fileType = textOrEmpty(previewItem.fileType).trim().toUpperCase().replace(/^\./, '');
+        return (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-md">
-          <div className="flex h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-[2rem] bg-white shadow-2xl dark:bg-slate-800">
-            <div className="flex items-center justify-between gap-4 border-b border-slate-200 bg-slate-50 px-6 py-5 dark:border-slate-700 dark:bg-slate-900">
+          <div role="dialog" aria-modal="true" aria-labelledby="payment-archive-title" className="flex h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-[2rem] bg-white shadow-2xl dark:bg-slate-800">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-4 py-4 dark:border-slate-700 dark:bg-slate-900 sm:px-6">
               <div className="min-w-0">
-                <p className="text-[10px] font-black tracking-[0.24em] text-primary-600">财务发票预览</p>
-                <h3 className="mt-1 truncate text-lg font-black text-slate-900 dark:text-white">{invoicePreviewItem.title}</h3>
-                <p className="mt-1 text-xs font-bold text-slate-500">{invoicePreviewItem.projectName} · {invoicePreviewItem.fileType}</p>
+                <p className="text-xs font-black text-primary-600">{archiveCategories[getArchiveCategory(previewItem)]}预览</p>
+                <h3 id="payment-archive-title" className="mt-1 truncate text-lg font-black text-slate-900 dark:text-white">{textOrEmpty(previewItem.title) || '未命名资料'}</h3>
+                <p className="mt-1 text-xs font-bold text-slate-500">{textOrEmpty(previewItem.projectName)} · {fileType}</p>
               </div>
-              <div className="flex items-center gap-2">
-                <a href={getArchiveDownloadUrl(invoicePreviewItem.url)} download className="rounded-2xl bg-primary-600 px-5 py-3 text-xs font-black text-white shadow-lg shadow-primary-500/20 hover:bg-primary-700">下载发票</a>
-                <button onClick={() => setInvoicePreviewItem(null)} className="rounded-2xl border border-slate-200 bg-white p-3 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700"><X className="h-5 w-5" /></button>
+              <div className="flex shrink-0 items-center gap-2">
+                {url && <a href={getArchiveUrl(url, true)} download className="rounded-2xl bg-primary-600 px-3 py-3 text-xs font-black text-white hover:bg-primary-700 sm:px-5">下载原件</a>}
+                <button type="button" onClick={() => setPreviewItem(null)} aria-label="关闭资料预览" className="rounded-2xl border border-slate-200 bg-white p-3 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700"><X className="h-5 w-5" /></button>
               </div>
             </div>
             <div className="min-h-0 flex-1 bg-slate-100 p-2 dark:bg-slate-950 sm:p-5">
-              {invoicePreviewItem.url && invoicePreviewItem.fileType === 'PDF' ? (
-                <React.Suspense fallback={<div className="flex h-full items-center justify-center text-sm font-black text-slate-500">正在启动 PDF 查看器…</div>}><PdfPreview src={invoicePreviewItem.url} title={invoicePreviewItem.title} /></React.Suspense>
-              ) : invoicePreviewItem.url && ['JPG', 'JPEG', 'PNG', 'GIF'].includes(invoicePreviewItem.fileType) ? (
-                <img src={invoicePreviewItem.url} alt={invoicePreviewItem.title} className="mx-auto h-full max-w-full rounded-2xl object-contain shadow-xl" />
-              ) : (
-                <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white text-center dark:border-slate-700 dark:bg-slate-900">
-                  <FileCheck className="mb-4 h-12 w-12 text-slate-300" />
-                  <p className="text-sm font-black text-slate-700 dark:text-slate-200">该发票格式暂不支持在线预览</p>
-                  <p className="mt-2 text-xs font-bold text-slate-400">请点击右上角下载后查看</p>
-                </div>
-              )}
+              <React.Suspense fallback={<div role="status" className="flex h-full items-center justify-center text-sm text-slate-500">正在加载预览…</div>}>
+                {url && fileType === 'PDF' ? <PdfPreview src={url} title={previewItem.title} /> :
+                  url && ['DOCX', 'XLS', 'XLSX', 'CSV'].includes(fileType) ? <ArchiveOfficePreview key={url} url={url} fileType={fileType} /> :
+                  url && ['JPG', 'JPEG', 'PNG', 'GIF', 'WEBP'].includes(fileType) ? (
+                    <img src={url} alt={previewItem.title} className="mx-auto h-full max-w-full rounded-2xl object-contain" />
+                  ) : url && ['MP4', 'MOV', 'WEBM'].includes(fileType) ? (
+                    <video src={url} controls playsInline preload="metadata" className="mx-auto h-full max-w-full rounded-2xl bg-black" />
+                  ) : url && ['MP3', 'WAV'].includes(fileType) ? (
+                    <div className="flex h-full items-center justify-center"><audio src={url} controls preload="metadata" className="max-w-full" /></div>
+                  ) : (
+                    <div className="flex h-full items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-4 text-center text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                      {url ? '此格式请点击右上角「下载原件」后查看。' : '此文件不可用，请核对工程档案中的附件。'}
+                    </div>
+                  )}
+              </React.Suspense>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {isModalOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-md p-4 transition-all">
@@ -749,7 +829,7 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
                             <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mt-1">Payment & Accounting Record</p>
                         </div>
                     </div>
-                    <button onClick={() => setIsModalOpen(false)} className="p-4 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-all group active:scale-90">
+                    <button disabled={isSavingPayment} onClick={() => setIsModalOpen(false)} className="p-4 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-full transition-all group active:scale-90">
                         <X className="w-8 h-8 text-slate-50 group-hover:rotate-90 transition-transform" />
                     </button>
                 </div>
@@ -761,7 +841,7 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
                                 <label className="block text-[10px] font-black text-slate-500 uppercase tracking-widest mb-2 pl-1">选择关联系统项目</label>
                                 <select 
                                     className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-2xl px-5 py-4 outline-none focus:border-primary-500 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-black transition-all shadow-sm"
-                                    value={formData.projectId}
+                                    disabled={!!editingItem?.receiptLedger?.length} value={formData.projectId}
                                     onChange={e => handleProjectChange(e.target.value)}
                                 >
                                     <option value="">-- 手动录入模式 --</option>
@@ -841,8 +921,8 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
                             <input className="w-full border-2 border-slate-100 dark:border-slate-700 rounded-[1.5rem] px-6 py-5 outline-none focus:border-primary-500 text-sm bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-black transition-all shadow-sm" value={formData.paymentTerms} onChange={e => setFormData({...formData, paymentTerms: e.target.value})} placeholder="例如：预付30% (启动后10日) - 进场50% - 验收20%" />
                         </div>
                         <div>
-                            <label className="block text-[10px] font-black text-emerald-600 uppercase tracking-widest mb-2 pl-1">累计已回款额 (¥) *</label>
-                            <input type="number" step="0.01" className="w-full border-2 border-emerald-100 dark:border-emerald-800 bg-emerald-50/40 dark:bg-slate-950 rounded-2xl px-5 py-4 outline-none focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 text-base font-mono font-black text-emerald-700 dark:text-emerald-400 transition-all shadow-sm" value={formData.receivedAmount} onChange={e => setFormData({...formData, receivedAmount: e.target.value})} />
+                            <label className="block text-[10px] font-black text-emerald-600 uppercase tracking-widest mb-2 pl-1">{editingItem?.receiptLedger?.length ? "已回款（在详情中逐笔登记）" : "期初已回款额 (¥)"}</label>
+                            <input type="number" step="0.01" className="w-full border-2 border-emerald-100 dark:border-emerald-800 bg-emerald-50/40 dark:bg-slate-950 rounded-2xl px-5 py-4 outline-none focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 text-base font-mono font-black text-emerald-700 dark:text-emerald-400 transition-all shadow-sm" readOnly={!!editingItem?.receiptLedger?.length} value={formData.receivedAmount} onChange={e => setFormData({...formData, receivedAmount: e.target.value})} />
                         </div>
                         <div>
                             <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2 pl-1">累计开票总额 (¥)</label>
@@ -865,8 +945,8 @@ const PaymentDashboard: React.FC<PaymentDashboardProps> = ({
                 </div>
 
                 <div className="flex justify-end gap-5 mt-16 border-t-2 border-slate-50 dark:border-slate-700 pt-10 transition-all">
-                    <button onClick={() => setIsModalOpen(false)} className="px-10 py-4 text-slate-500 font-black uppercase tracking-widest text-xs transition-colors hover:text-slate-700">放弃录入</button>
-                    <button onClick={handleSave} className="px-14 py-4 bg-primary-600 text-white rounded-[1.5rem] font-black shadow-2xl shadow-primary-500/40 flex items-center gap-3 transition-all active:scale-95 uppercase tracking-widest text-xs hover:bg-primary-700">
+                    <button disabled={isSavingPayment} onClick={() => setIsModalOpen(false)} className="px-10 py-4 text-slate-500 font-black uppercase tracking-widest text-xs transition-colors hover:text-slate-700">放弃录入</button>
+                    <button disabled={isSavingPayment} onClick={handleSave} className="px-14 py-4 bg-primary-600 text-white rounded-[1.5rem] font-black shadow-2xl shadow-primary-500/40 flex items-center gap-3 transition-all active:scale-95 uppercase tracking-widest text-xs hover:bg-primary-700">
                         <Save className="w-5 h-5" /> 同步至回款台账
                     </button>
                 </div>

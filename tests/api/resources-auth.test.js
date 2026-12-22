@@ -1,3 +1,5 @@
+import { request as httpRequest } from 'node:http';
+import { once } from 'node:events';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
@@ -27,6 +29,27 @@ class FakeResourcePool {
       return [user ? [{ id: user.id, json_data: JSON.stringify(user) }] : [], []];
     }
 
+    if (normalized.startsWith('SELECT owner_id FROM upload_owners')) {
+      const known = [
+        '/api/uploads/12345678-1234-4123-8123-123456789abc.jpg',
+        '/api/uploads/22345678-1234-4123-8123-123456789abc.jpg',
+        '/api/uploads/1769674116177-400514667.pdf',
+        '/api/uploads/1769674116177-400514667.xlsx',
+        '/api/uploads/12345678-1234-4123-8123-123456789abc.mp4'
+      ];
+      return [known.includes(parameters[0]) ? [{ owner_id: 'u-2' }] : [], []];
+    }
+    if (normalized.includes('WHERE JSON_SEARCH')) return [[], []];
+    const updateJson = normalized.match(/^UPDATE `([a-z_]+)` SET json_data = \? WHERE id = \?(?: AND COALESCE\(JSON_EXTRACT\(json_data, '\$\.revision'\), 0\) = \?)?$/);
+    if (updateJson) {
+      const [json, id, expected] = parameters;
+      const rows = updateJson[1] === 'users' ? this.users : this.resources.get(updateJson[1]);
+      if (!rows?.has(id) || (expected !== undefined && (rows.get(id).revision ?? 0) !== expected)) {
+        return [{ affectedRows: 0 }, []];
+      }
+      rows.set(id, JSON.parse(json));
+      return [{ affectedRows: 1 }, []];
+    }
     if (normalized.startsWith('INSERT INTO auth_sessions')) {
       const [id, tokenHash, userId, , , , , expiresAt, absoluteExpiresAt] =
         parameters;
@@ -67,7 +90,7 @@ class FakeResourcePool {
       normalized.startsWith('UPDATE auth_sessions SET revoked_at') &&
       normalized.includes('WHERE user_id = ?')
     ) {
-      const [revokedAt, userId] = parameters;
+      const [revokedAt, userId] = parameters.length===1 ? [new Date(),parameters[0]] : parameters;
       let affectedRows = 0;
       for (const session of this.sessions.values()) {
         if (session.userId === userId && !session.revokedAt) {
@@ -78,6 +101,10 @@ class FakeResourcePool {
       return [{ affectedRows }, []];
     }
 
+    if (normalized === 'SELECT json_data FROM channels WHERE id = ? LIMIT 1') {
+      const channel = this.resources.get('channels')?.get(parameters[0]);
+      return [channel ? [{json_data:JSON.stringify(channel)}] : [], []];
+    }
     if (normalized === 'SELECT json_data FROM users WHERE id = ? LIMIT 1') {
       const user = this.users.get(parameters[0]);
       return [user ? [{ json_data: JSON.stringify(user) }] : [], []];
@@ -114,8 +141,18 @@ class FakeResourcePool {
       return [{ affectedRows: 1 }, []];
     }
 
+    if (normalized === 'INSERT INTO recycle_bin (id, json_data) VALUES (?, ?)') {
+      if (!this.resources.has('recycle_bin')) this.resources.set('recycle_bin', new Map());
+      this.resources.get('recycle_bin').set(parameters[0], JSON.parse(parameters[1]));
+      return [{ affectedRows: 1 }];
+    }
+    const deletion = normalized.match(/^DELETE FROM `([a-z_]+)` WHERE id = \?$/);
+    if (deletion) {
+      const records=deletion[1]==='users'?this.users:this.resources.get(deletion[1]);
+      return [{ affectedRows: Number(records?.delete(parameters[0])) }];
+    }
     const recordByIdMatch = normalized.match(
-      /^SELECT json_data FROM `([a-z_]+)` WHERE id = \? LIMIT 1$/
+      /^SELECT json_data FROM `([a-z_]+)` WHERE id = \?(?: LIMIT 1| FOR UPDATE)?$/
     );
     if (recordByIdMatch) {
       const table = recordByIdMatch[1];
@@ -523,6 +560,7 @@ test('project identity, code and creation time stay immutable after creation', a
 test('approval creation always persists an initial auditable version', async () => {
   const { app, pool } = await createResourceTestApp();
   const cookie = await login(app);
+  pool.resources.set('archives', new Map([['archive-1', {id: 'archive-1', projectId: 'p-1'}]]));
   const createdAt = '2026-07-29T00:00:00.000Z';
   const response = await request(app)
     .post('/approvals')
@@ -781,8 +819,8 @@ test('only the archive uploader or default administrator can rename a stored fil
     id: 'archive-rename',
     title: '原文件名',
     category: 'Invoice',
-    projectId: 'p-sales',
-    projectName: 'Sales Project',
+    projectId: 'p-1',
+    projectName: 'Project',
     fileType: 'PDF',
     size: '12 KB',
     uploadDate: '2026-08-11T00:00:00.000Z',
@@ -999,4 +1037,220 @@ test('an invalid archive prevents the entire batch from being saved', async () =
     .expect(400);
 
   assert.equal(pool.resources.get('archives')?.size || 0, 0);
+});
+
+test('concurrent editors of one production record cannot overwrite the winning revision', async () => {
+  const { app } = await createResourceTestApp();
+  const cookie = await loginSalesManager(app);
+  const draft = { id: 'p-sales', projectId: 'p-sales', items: [] };
+  await request(app).post('/production').set('Cookie', cookie).set('Origin', 'https://erp.example.test')
+    .send(draft).expect(201);
+  const save = (name, revision) => request(app).put('/production/p-sales').set('Cookie', cookie)
+    .set('Origin', 'https://erp.example.test').send({ ...draft, revision, items: [{ id: '1', name }] });
+  const results = await Promise.all([save('工作台', 0), save('蒸柜', 0)]);
+  assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
+  const winner = results.find(result => result.status === 200).body;
+  assert.equal(winner.revision, 1);
+  const read = await request(app).get('/production').set('Cookie', cookie).expect(200);
+  assert.deepEqual(read.body.find(record => record.id === draft.id).items, winner.items);
+  assert.equal((await save('补录设备', 1).expect(200)).body.revision, 2);
+});
+
+test('project and payment saves reject revisions that were already replaced', async () => {
+  const { app, pool } = await createResourceTestApp();
+  const cookie = await login(app);
+  const origin = 'https://erp.example.test';
+  const write = (resource, id, record) => request(app).put('/' + resource + '/' + id)
+    .set('Cookie', cookie).set('Origin', origin).send(record);
+
+  const project = pool.resources.get('projects').get('p-1');
+  await write('projects', project.id, { ...project, name: '新的工程名称' }).expect(200);
+  await write('projects', project.id, { ...project, name: '旧版本写入' }).expect(409);
+  assert.equal(pool.resources.get('projects').get(project.id).name, '新的工程名称');
+
+  const { body: payment } = await request(app).post('/payments').set('Cookie', cookie).set('Origin', origin)
+    .send({ id: 'payment-local', projectId: project.id, projectName: '新的工程名称', receivedAmount: 100 }).expect(201);
+  assert.equal(payment.canEdit, true);
+  await write('payments', payment.id, { ...payment, receivedAmount: 'invalid' }).expect(400);
+  await write('payments', payment.id, { ...payment, receivedAmount: 200 }).expect(200);
+  await write('payments', payment.id, { ...payment, receivedAmount: 300 }).expect(409);
+  assert.equal(pool.resources.get('payments').get(payment.id).receivedAmount, 200);
+});
+
+test('production accepts larger lists without raising the limit on other endpoints', async () => {
+  const { app } = await createResourceTestApp();
+  const cookie = await loginSalesManager(app);
+  const origin = 'https://erp.example.test';
+  const notes = 'x'.repeat(2 * 1024 * 1024 + 10);
+  const production = { projectId: 'p-sales', items: [], notes };
+  const post = path => request(app).post(path).set('Cookie', cookie).set('Origin', origin);
+  // 无会话时服务器在读取正文前就返回 401。避免客户端仍在写入大正文时
+  // 触发 ECONNRESET，直接断言仅发出请求头就能得到拒绝响应。
+  const server=app.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  try {
+    const req=httpRequest({host:'127.0.0.1',port:server.address().port,method:'POST',path:'/production',
+      headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(JSON.stringify(production))},
+      signal:AbortSignal.timeout(3000),agent:false});
+    try {
+      const response=once(req,'response');
+      req.flushHeaders();
+      const [res]=await response;
+      res.resume();
+      assert.equal(res.statusCode,401);
+    } finally {req.destroy();}
+  } finally {server.close();}
+  await post('/production').send(production).expect(201);
+  await post('/payments').send({ id: 'too-large', notes }).expect(413);
+});
+
+test('workflow registration saves the archive and node together and retries with the same id', async () => {
+  const { app, pool } = await createResourceTestApp();
+  const cookie = await login(app);
+  const value = {
+    projectId: 'p-1',
+    nodeId: 'node-1',
+    attachment: {
+      id: 'local-file', name: '报价.v2.pdf', type: 'application/pdf', size: '1 KB',
+      category: 'Contract', url: '/api/uploads/1769674116177-400514667.pdf'
+    }
+  };
+  const submit = data => request(app).post('/archives/workflow').set('Cookie', cookie)
+    .set('Origin', 'https://erp.example.test').send(data);
+  await submit({ ...value, nodeId: 'missing' }).expect(404);
+  assert.equal(pool.resources.get('archives')?.has(value.attachment.id) ?? false, false);
+  const { body: saved } = await submit(value).expect(201);
+  assert.equal(saved.archive.title, '报价.v2');
+  assert.equal(saved.project.revision, 1);
+  assert.equal(saved.project.nodes[0].attachments.length, 1);
+  const { body: retried } = await submit(value).expect(201);
+  assert.deepEqual(retried, saved);
+});
+
+test('a protected historical project is recycled only after its assigned administrator signs', async () => {
+  const { app, pool } = await createResourceTestApp();
+  const applicant = await loginSalesManager(app);
+  const adminCookie = await loginAdmin(app);
+  const origin = 'https://erp.example.test';
+  await request(app).delete('/projects/p-sales').set('Cookie', applicant).set('Origin', origin).expect(403);
+  const { body: pending } = await request(app).post('/approvals').set('Cookie', applicant).set('Origin', origin)
+    .send({ id: 'approval-delete', title: '删除旧工程', status: 'Pending', type: 'Deletion', relatedType: 'projects',
+      relatedId: 'p-sales', currentContent: '旧工程已归档', currentAttachments: [], approverIds: [] }).expect(201);
+  assert.deepEqual(pending.approverIds, ['u-1']);
+  const decision = { ...pending, status: 'Approved', versions: [{ ...pending.versions[0], outcomes: [{
+    approverId: 'u-1', approverName: 'admin', date: new Date().toISOString(), comment: '同意', status: 'Approved'
+  }] }] };
+  const result = await request(app).put('/approvals/approval-delete').set('Cookie', adminCookie).set('Origin', origin)
+    .send(decision).expect(200);
+  assert.equal(result.body.actionExecutionStatus, 'Completed');
+  assert.equal(result.body.revision, 1);
+  assert.equal(pool.resources.get('projects').has('p-sales'), false);
+  assert.equal([...pool.resources.get('recycle_bin').values()][0].originalId, 'p-sales');
+});
+
+test('删除申请发起后若工程已修改，签署不能删除变更后的工程', async () => {
+  const { app, pool } = await createResourceTestApp();
+  const applicant = await loginSalesManager(app);
+  const adminCookie = await loginAdmin(app);
+  const origin = 'https://erp.example.test';
+  await request(app).delete('/projects/p-sales').set('Cookie', applicant).set('Origin', origin).expect(403);
+  const { body: pending } = await request(app).post('/approvals').set('Cookie', applicant).set('Origin', origin)
+    .send({ id: 'approval-delete', title: '删除旧工程', status: 'Pending', type: 'Deletion', relatedType: 'projects',
+      relatedId: 'p-sales', currentContent: '旧工程已归档', currentAttachments: [], approverIds: [] }).expect(201);
+  assert.deepEqual(pending.approverIds, ['u-1']);
+  const decision = { ...pending, status: 'Approved', versions: [{ ...pending.versions[0], outcomes: [{
+    approverId: 'u-1', approverName: 'admin', date: new Date().toISOString(), comment: '同意', status: 'Approved'
+  }] }] };
+  const project = pool.resources.get('projects').get('p-sales');
+  project.name = '更新后的工程';
+  await request(app).put('/approvals/approval-delete').set('Cookie',adminCookie).set('Origin',origin)
+    .send(decision).expect(409);
+  assert.equal(pool.resources.get('projects').get('p-sales').name, '更新后的工程');
+});
+
+test('回款流水保留期初和原凭证，冲销可追溯，拒绝重复记账、越权和直接改余额',async()=>{
+  const {app,pool}=await createResourceTestApp();
+  const admin=await loginAdmin(app), member=await login(app);
+  const url='/payments/pay-hidden/receipts';
+  const post=(cookie,input)=>request(app).post(url).set('Cookie',cookie).set('Origin','https://erp.example.test').send(input);
+  const row=pool.resources.get('payments').get('pay-hidden');
+  row.receivedAmount=100.05;
+  const payload={kind:'receipt',id:'entry-0001',date:'2025-01-01',revision:0,amount:'19.95',reference:'银行单-1'};
+  await post(member,payload).expect(403);
+  const {body:saved}=await post(admin,payload).expect(200);
+  assert.equal(saved.receivedAmount,120);
+  assert.equal(saved.openingCents,10005);
+  assert.equal(saved.receiptLedger[0].actorId,'u-1');
+  const retry=await post(admin,payload).expect(200);
+  assert.equal(retry.body.receiptLedger.length,1);
+  await post(admin,{...payload,revision:1,id:'entry-0002'}).expect(409);
+  await post(admin,{...payload,reference:'new',id:'entry-0003'}).expect(409);
+  const update=data=>request(app).put('/payments/pay-hidden').set('Cookie',admin).set('Origin','https://erp.example.test').send(data);
+  await update({...saved,receivedAmount:119}).expect(409);
+  const changed=await update({...saved,receiptLedger:[],paymentTerms:'已核对'}).expect(200);
+  assert.deepEqual(changed.body.receiptLedger,saved.receiptLedger);
+  const rollback={kind:'reversal',id:'reverse-01',date:'2025-01-02',revision:2,reverses:payload.id};
+  await post(admin,rollback).expect(400);
+  const result=await post(admin,{...rollback,note:'凭证录错'}).expect(200);
+  assert.equal(result.body.receivedAmount,100.05);
+  assert.equal(result.body.receiptLedger.length,2);
+  await post(admin,{...rollback,id:'reverse-02',revision:3,note:'重复'}).expect(409);
+});
+
+test('催办仅限申请人，锁定当前环节，签署后不能继续催办',async()=>{
+  const {app,pool}=await createResourceTestApp();
+  const owner=await login(app),admin=await loginAdmin(app);
+  const target={id:'a-follow',applicantId:'u-2',title:'交付',status:'Pending',strategy:'SEQUENTIAL',
+    approverIds:['u-1','u-3'],versions:[{version:1,outcomes:[]}]};
+  pool.resources.set('approvals',new Map([[target.id,target]]));
+  const post=(cookie,revision)=>request(app).post('/approvals/a-follow/remind').set('Cookie',cookie)
+    .set('Origin','https://erp.example.test').send({revision});
+  await post(admin,0).expect(403);
+  const result=await post(owner,0).expect(200);
+  assert.deepEqual(result.body.lastReminder.reviewers,['u-1']);
+  await post(owner,0).expect(409);
+  await post(owner,1).expect(429);
+  pool.resources.get('approvals').get(target.id).status='Approved';
+  await post(owner,1).expect(409);
+});
+
+test('不在私聊成员中无法按频道分页，摘要与搜索也不包含该会话',async()=>{
+  const {app,pool}=await createResourceTestApp();
+  pool.resources.set('channels',new Map([['hidden',{type:'Private',id:'hidden',participants:['u-1','u-3']}]]));
+  const cookie=await login(app);
+  const get=query=>request(app).get('/messages').query(query).set('Cookie',cookie);
+  await get({sync:'page',channelId:'hidden'}).expect(403);
+  assert.deepEqual((await get({sync:'summary'}).expect(200)).body.channels,[]);
+  assert.deepEqual((await get({sync:'search',q:'word'}).expect(200)).body,[]);
+});
+
+test('注销前逐项核对旧工程姓名、明确负责人、审批和群主',async()=>{
+  const {app,pool}=await createResourceTestApp();
+  const admin=await loginAdmin(app);
+  const oldLogin=await login(app);
+  const remove=()=>request(app).delete('/users/u-2').set('Cookie',admin).set('Origin','https://erp.example.test');
+  assert.match((await remove().expect(409)).body.error,/1 个工程/);
+  pool.resources.get('projects').get('p-1').managerId='u-3';
+  pool.resources.set('channels',new Map([['g',{type:'Group',creatorId:'u-2'}]]));
+  pool.resources.set('approvals',new Map([['a',{status:'Pending',approverIds:['u-2']}]]));
+  assert.match((await remove().expect(409)).body.error,/0 个工程、1 项在审申请和 1 个群组/);
+  assert.ok(pool.users.has('u-2'));
+  pool.resources.get('approvals').get('a').status='Approved';
+  pool.resources.get('channels').get('g').creatorId='u-3';
+  await remove().expect(200);
+  await request(app).get('/projects').set('Cookie',oldLogin).expect(401);
+  assert.equal(pool.users.has('u-2'),false);
+  assert.equal(pool.resources.get('recycle_bin').size,1);
+});
+
+test('发送方设备时间异常不影响消息顺序，同一条消息重试保留原服务端时间',async()=>{
+  const {app,pool}=await createResourceTestApp();
+  const cookie=await login(app);
+  pool.resources.set('channels',new Map([['g',{type:'General',id:'g'}]]));
+  const message={id:'same-message',channelId:'g',content:'检查',timestamp:'2099-01-01T00:00:00.000Z'};
+  const send=()=>request(app).post('/messages').set('Cookie',cookie).set('Origin','https://erp.example.test').send(message);
+  const saved=(await send().expect(201)).body;
+  assert.ok(Date.parse(saved.timestamp)<=Date.now());
+  assert.equal((await send().expect(200)).body.timestamp,saved.timestamp);
+  assert.equal(pool.resources.get('messages').size,1);
 });

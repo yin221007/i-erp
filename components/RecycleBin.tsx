@@ -54,10 +54,10 @@ const RecycleBin: React.FC<RecycleBinProps> = ({ items, currentUser, onRestore, 
               </div>
               <h2 className="text-2xl md:text-3xl font-black text-slate-900 dark:text-white tracking-tight">系统回收站</h2>
            </div>
-           <p className="text-slate-500 dark:text-slate-400 font-bold ml-12 mt-1 text-sm md:text-base">数据在回收站中将保留 30 天，逾期将永久自动删除。</p>
+           <p className="text-slate-500 dark:text-slate-400 font-bold ml-12 mt-1 text-sm md:text-base">删除记录可在此恢复，由超级管理员决定何时永久清理。</p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
+        <div className="erp-tools flex flex-wrap items-center gap-3 w-full md:w-auto">
             <div className="relative flex-1 md:w-64">
                 <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
                 <input 
@@ -107,7 +107,7 @@ const RecycleBin: React.FC<RecycleBinProps> = ({ items, currentUser, onRestore, 
               <h4 className="text-sm font-black text-orange-800 dark:text-orange-200 uppercase tracking-widest">安全与清理声明</h4>
               <p className="text-xs text-orange-600 dark:text-orange-400 mt-1 font-medium leading-relaxed">
                   1. 为了防止误操作，删除的数据将在此暂存。恢复数据将还原其完整状态。<br />
-                  2. <b>30 天自动清理规则：</b> 任何入库超过 30 天的项目将被数据库彻底粉碎。<br />
+                  2. 恢复账号需要超级管理员权限。<br />
                   3. 彻底删除或清空回收站权限仅授予<b>系统核心超级管理员</b>。
               </p>
           </div>
@@ -151,6 +151,7 @@ const RecycleBin: React.FC<RecycleBinProps> = ({ items, currentUser, onRestore, 
                           </div>
                           <div className="col-span-12 md:col-span-3 flex items-center justify-end md:justify-center gap-3">
                               <button 
+                                disabled={item.resourceType === 'users' && !isSuperAdmin}
                                 onClick={() => onRestore(item.id)}
                                 className="flex items-center gap-1.5 px-4 py-2 bg-white dark:bg-slate-700 text-primary-600 dark:text-primary-400 border border-primary-100 dark:border-primary-900 rounded-xl hover:bg-primary-600 hover:text-white transition-all shadow-sm text-[10px] font-black uppercase tracking-widest active:scale-90"
                               >

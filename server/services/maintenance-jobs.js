@@ -4,7 +4,6 @@ import {
   readFile,
   readdir,
   rename,
-  rmdir,
   writeFile
 } from 'node:fs/promises';
 import path from 'node:path';
@@ -205,7 +204,8 @@ export function createMaintenanceQueue({
   queueRoot,
   secret,
   now = () => new Date(),
-  randomUUID = defaultRandomUUID
+  randomUUID = defaultRandomUUID,
+  pool
 }) {
   if (!path.isAbsolute(queueRoot || '')) {
     throw new Error('queueRoot must be an absolute path');
@@ -218,9 +218,10 @@ export function createMaintenanceQueue({
     failed: path.join(queueRoot, 'failed'),
     status: path.join(queueRoot, 'status'),
     nonces: path.join(queueRoot, 'nonces'),
-    enqueueLock: path.join(queueRoot, '.enqueue.lock')
+
   };
 
+  let submitting = false;
   return {
     async hasActiveJob() {
       const [pending, running] = await Promise.all([
@@ -232,19 +233,18 @@ export function createMaintenanceQueue({
 
     async enqueue({ operation, backupId = null, requestedBy }) {
       await mkdir(queueRoot, { recursive: true, mode: 0o700 });
+      if (submitting) throw maintenanceError('Another maintenance job is already active', 'MAINTENANCE_JOB_ACTIVE');
+      submitting = true;
+      let connection;
+      let locked = false;
       try {
-        await mkdir(directories.enqueueLock, { mode: 0o700 });
-      } catch (error) {
-        if (error.code === 'EEXIST') {
-          throw maintenanceError(
-            'Another maintenance job is already active',
-            'MAINTENANCE_JOB_ACTIVE'
-          );
+        // 数据库命名锁跨后端实例生效，连接意外断开后由 MariaDB 自动释放。
+        if (pool) {
+          connection = await pool.getConnection();
+          const [rows] = await connection.query("SELECT GET_LOCK(CONCAT('ierp-queue-', MD5(DATABASE())), 0) AS acquired");
+          locked = Number(rows[0]?.acquired) === 1;
+          if (!locked) throw maintenanceError('Another maintenance job is already active', 'MAINTENANCE_JOB_ACTIVE');
         }
-        throw error;
-      }
-
-      try {
         if (await this.hasActiveJob()) {
           throw maintenanceError(
             'Another maintenance job is already active',
@@ -274,7 +274,12 @@ export function createMaintenanceQueue({
         await atomicJsonWrite(directories.pending, job.id, job);
         return safeJob(job);
       } finally {
-        await rmdir(directories.enqueueLock).catch(() => {});
+        submitting = false;
+        if (locked) {
+          try { await connection.query("SELECT RELEASE_LOCK(CONCAT('ierp-queue-', MD5(DATABASE())))"); }
+          catch { connection.destroy(); connection = null; }
+        }
+        connection?.release();
       }
     },
 
